@@ -1,10 +1,17 @@
 import { randomUUID } from "node:crypto";
 import {
   createServer,
+  type IncomingMessage,
   type Server as HttpServer,
 } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { createGlobalOwner, type GlobalOwner } from "./mcp-server.js";
+import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import {
+  createGlobalRuntime,
+  createGlobalSession,
+  type GlobalRuntime,
+  type GlobalSession,
+} from "./mcp-server.js";
 import { log, logError } from "../utils/logger.js";
 
 export interface GlobalHttpOwner {
@@ -29,18 +36,41 @@ function closeHttpServer(server: HttpServer): Promise<void> {
   });
 }
 
+async function readJsonBody(request: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+function sendJsonError(
+  response: import("node:http").ServerResponse,
+  status: number,
+  code: number,
+  message: string,
+): void {
+  response.writeHead(status, { "content-type": "application/json" });
+  response.end(JSON.stringify({
+    jsonrpc: "2.0",
+    error: { code, message },
+    id: null,
+  }));
+}
+
+interface HttpSession {
+  readonly session: GlobalSession;
+  readonly transport: StreamableHTTPServerTransport;
+}
+
 export async function startGlobalHttpOwner(
   options: GlobalHttpOwnerOptions = {},
 ): Promise<GlobalHttpOwner> {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 8713;
   const path = options.path ?? "/mcp";
-  const owner: GlobalOwner = await createGlobalOwner();
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: () => randomUUID(),
-  });
-
-  await owner.server.connect(transport);
+  const runtime: GlobalRuntime = createGlobalRuntime();
+  const sessions = new Map<string, HttpSession>();
 
   const httpServer = createServer(async (request, response) => {
     const requestUrl = new URL(
@@ -54,20 +84,69 @@ export async function startGlobalHttpOwner(
     }
 
     try {
-      await transport.handleRequest(request, response);
+      const sessionId = request.headers["mcp-session-id"];
+      if (typeof sessionId === "string") {
+        const existing = sessions.get(sessionId);
+        if (!existing) {
+          sendJsonError(response, 404, -32001, "Session not found");
+          return;
+        }
+        await existing.transport.handleRequest(request, response);
+        return;
+      }
+
+      if (request.method !== "POST") {
+        sendJsonError(
+          response,
+          400,
+          -32000,
+          "Mcp-Session-Id header is required",
+        );
+        return;
+      }
+
+      const body = await readJsonBody(request);
+      if (!isInitializeRequest(body)) {
+        sendJsonError(
+          response,
+          400,
+          -32000,
+          "Only initialization requests may omit Mcp-Session-Id",
+        );
+        return;
+      }
+
+      const session = await createGlobalSession(runtime);
+      let initializedSessionId: string | undefined;
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => randomUUID(),
+        onsessioninitialized: (id) => {
+          initializedSessionId = id;
+          sessions.set(id, { session, transport });
+        },
+      });
+      transport.onclose = () => {
+        if (initializedSessionId) {
+          sessions.delete(initializedSessionId);
+        }
+      };
+
+      await session.server.connect(transport);
+      try {
+        await transport.handleRequest(request, response, body);
+        if (!initializedSessionId) {
+          await session.close();
+        }
+      } catch (error) {
+        await session.close();
+        throw error;
+      }
     } catch (error) {
       logError("Streamable HTTP request failed", error);
       if (!response.headersSent) {
-        response.writeHead(500, { "content-type": "application/json" });
-      }
-      if (!response.writableEnded) {
-        response.end(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            error: { code: -32603, message: "Internal server error" },
-            id: null,
-          }),
-        );
+        sendJsonError(response, 500, -32603, "Internal server error");
+      } else if (!response.writableEnded) {
+        response.end();
       }
     }
   });
@@ -81,8 +160,7 @@ export async function startGlobalHttpOwner(
       });
     });
   } catch (error) {
-    await transport.close();
-    owner.close();
+    runtime.close();
     throw error;
   }
 
@@ -101,10 +179,14 @@ export async function startGlobalHttpOwner(
       if (closed) return;
       closed = true;
       try {
-        await transport.close();
-        await closeHttpServer(httpServer);
+        const closeListener = closeHttpServer(httpServer);
+        await Promise.all([
+          closeListener,
+          ...Array.from(sessions.values(), ({ session }) => session.close()),
+        ]);
       } finally {
-        owner.close();
+        sessions.clear();
+        runtime.close();
       }
     },
   };

@@ -16,7 +16,7 @@ vi.mock("node:os", async (importOriginal) => {
 });
 
 describe("native global Streamable HTTP owner", () => {
-  it("initializes, lists tools, and performs a real lookup", async () => {
+  it("keeps two sessions isolated over one shared index owner", async () => {
     const home = mkdtempSync(join(tmpdir(), "sverklo-http-owner-home-"));
     testState.home = home;
     const repo = mkdtempSync(join(tmpdir(), "sverklo-http-owner-repo-"));
@@ -58,31 +58,95 @@ describe("native global Streamable HTTP owner", () => {
       return originalFetch(input, init);
     }) as typeof fetch;
 
+    const { Indexer } = await import("../indexer/indexer.js");
+    const indexSpy = vi.spyOn(Indexer.prototype, "index");
     const { startGlobalHttpOwner } = await import("./http-owner.js");
     const owner = await startGlobalHttpOwner({ port: 0 });
-    const transport = new StreamableHTTPClientTransport(
+    const transportA = new StreamableHTTPClientTransport(
       new URL(`http://127.0.0.1:${owner.port}/mcp`),
     );
-    const client = new Client({
-      name: "native-owner-tracer",
+    const transportB = new StreamableHTTPClientTransport(
+      new URL(`http://127.0.0.1:${owner.port}/mcp`),
+    );
+    const clientA = new Client({
+      name: "native-owner-tracer-a",
       version: "0.1.0",
     });
+    const clientB = new Client({
+      name: "native-owner-tracer-b",
+      version: "0.1.0",
+    });
+    let sessionATerminated = false;
 
     try {
-      await client.connect(transport);
-      const { tools } = await client.listTools();
+      await clientA.connect(transportA);
+      await clientB.connect(transportB);
+      expect(transportA.sessionId).toBeTruthy();
+      expect(transportB.sessionId).toBeTruthy();
+      expect(transportA.sessionId).not.toBe(transportB.sessionId);
+      const sessionAId = transportA.sessionId!;
+
+      const { tools } = await clientA.listTools();
       expect(tools.some((tool) => tool.name === "lookup")).toBe(true);
 
-      const result = await client.callTool({
+      const [resultA, resultB] = await Promise.all([
+        clientA.callTool({
+          name: "lookup",
+          arguments: { repo: "fixture", symbol: "tracerAdd" },
+        }),
+        clientB.callTool({
+          name: "lookup",
+          arguments: { repo: "fixture", symbol: "tracerAdd" },
+        }),
+      ]);
+      expect(resultA.isError).not.toBe(true);
+      expect(resultB.isError).not.toBe(true);
+      expect(JSON.stringify(resultA.content)).toContain("tracerAdd");
+      expect(JSON.stringify(resultB.content)).toContain("tracerAdd");
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+
+      await transportA.terminateSession();
+      sessionATerminated = true;
+      await clientA.close();
+
+      const expiredResponse = await fetch(
+        `http://127.0.0.1:${owner.port}/mcp`,
+        {
+          method: "POST",
+          headers: {
+            accept: "application/json, text/event-stream",
+            "content-type": "application/json",
+            "mcp-protocol-version": "2025-06-18",
+            "mcp-session-id": sessionAId,
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 99,
+            method: "tools/list",
+            params: {},
+          }),
+        },
+      );
+      expect(expiredResponse.status).toBe(404);
+
+      const { tools: survivingTools } = await clientB.listTools();
+      expect(survivingTools.some((tool) => tool.name === "lookup")).toBe(true);
+      const survivingResult = await clientB.callTool({
         name: "lookup",
         arguments: { repo: "fixture", symbol: "tracerAdd" },
       });
-      expect(result.isError).not.toBe(true);
-      expect(JSON.stringify(result.content)).toContain("tracerAdd");
+      expect(survivingResult.isError).not.toBe(true);
+      expect(JSON.stringify(survivingResult.content)).toContain("tracerAdd");
+      expect(indexSpy).toHaveBeenCalledTimes(1);
     } finally {
-      await transport.terminateSession();
-      await client.close();
+      if (!sessionATerminated) {
+        await transportA.terminateSession().catch(() => undefined);
+        await clientA.close().catch(() => undefined);
+      }
+      await transportB.terminateSession().catch(() => undefined);
+      await clientB.close().catch(() => undefined);
       await owner.close();
+      indexSpy.mockRestore();
       global.fetch = originalFetch;
       delete process.env.SVERKLO_EMBEDDING_PROVIDER;
       delete process.env.SVERKLO_OPENAI_API_KEY;
