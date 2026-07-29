@@ -140,6 +140,7 @@ if (command && command !== "--help" && command !== "-h") {
       trace: "Show recent tool call traces (set SVERKLO_TRACE=1).",
       telemetry: "Manage opt-in telemetry (off by default). Subcommands: status, enable, disable.",
       setup: "Download the embedding model (~90MB). With --global: write global MCP config for Claude Code.",
+      serve: "Run the global owner over native Streamable HTTP. Usage: sverklo serve --transport streamable-http --listen 127.0.0.1:8713 --global.",
       install: "Alias for `sverklo setup`.",
       prune: "", // prune already prints its own --help inside the block
     };
@@ -3103,6 +3104,7 @@ Memory + offline maintenance:
 Setup / runtime:
   sverklo setup              Download the embedding model (~90MB)
   sverklo setup --global     Write global MCP config for Claude Code (multi-repo)
+  sverklo serve              Run the global owner over loopback Streamable HTTP
   sverklo ui [project-path]  Open the web dashboard
   sverklo activity           Show recent activity log (always-on audit trail)
   sverklo trace              Show recent tool call traces (set SVERKLO_TRACE=1)
@@ -3128,6 +3130,39 @@ Environment:
 `);
   process.exit(0);
 }
+
+if (command === "serve") {
+  const flags = args.slice(1);
+  const transportIndex = flags.indexOf("--transport");
+  const transport =
+    transportIndex >= 0 ? flags[transportIndex + 1] : "streamable-http";
+  if (transport !== "streamable-http") {
+    console.error("✗ serve currently supports only --transport streamable-http");
+    process.exit(2);
+  }
+
+  const listenIndex = flags.indexOf("--listen");
+  const listen =
+    listenIndex >= 0 ? flags[listenIndex + 1] : "127.0.0.1:8713";
+  const match = /^127\.0\.0\.1:(\d+)$/.exec(listen ?? "");
+  if (!match) {
+    console.error(
+      "✗ --listen must be loopback-only in this tracer bullet: 127.0.0.1:<port>",
+    );
+    process.exit(2);
+  }
+  const port = Number(match[1]);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    console.error("✗ --listen port must be between 0 and 65535");
+    process.exit(2);
+  }
+
+  const { runGlobalHttpOwner } = await import("../src/index.js");
+  runGlobalHttpOwner({ port }).catch((err) => {
+    console.error("Failed to start sverklo HTTP owner:", err);
+    process.exit(1);
+  });
+} else {
 
 // Issue #12: runtime mode resolution. Embedded is the default and does
 // what sverklo has always done. Shared and cloud are reserved names
@@ -3243,4 +3278,5 @@ if (isGlobalFlag || !hasExplicitPath) {
     console.error("Failed to start sverklo:", err);
     process.exit(1);
   });
+}
 }

@@ -815,7 +815,12 @@ function injectRepoParam<T extends { name: string; description: string; inputSch
 
 // ── Global MCP server (multi-repo mode) ──────────────────────────────
 
-export async function startGlobalMcpServer(): Promise<void> {
+export interface GlobalOwner {
+  server: Server;
+  close(): void;
+}
+
+export async function createGlobalOwner(): Promise<GlobalOwner> {
   const pool = new IndexerPool();
   const hints = new HintEngine();
 
@@ -1275,19 +1280,25 @@ export async function startGlobalMcpServer(): Promise<void> {
     }
   });
 
-  // Connect via stdio
+  return {
+    server,
+    close: () => pool.close(),
+  };
+}
+
+export async function startGlobalMcpServer(): Promise<void> {
+  const owner = await createGlobalOwner();
   const transport = new StdioServerTransport();
-  await server.connect(transport);
+  await owner.server.connect(transport);
 
   log("MCP server started in global mode (multi-repo)");
 
-  // Handle shutdown
   process.on("SIGINT", () => {
-    pool.close();
+    owner.close();
     process.exit(0);
   });
   process.on("SIGTERM", () => {
-    pool.close();
+    owner.close();
     process.exit(0);
   });
 }
