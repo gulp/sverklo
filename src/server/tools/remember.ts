@@ -2,6 +2,10 @@ import type { IndexMemory } from "../../indexer/index-memory.js";
 import { getGitState } from "../../memory/git-state.js";
 import { track } from "../../telemetry/index.js";
 import type { MemoryCategory, MemoryTier, MemoryKind } from "../../types/index.js";
+import {
+  trajectoryBuffer as processTrajectoryBuffer,
+  type TrajectoryBuffer,
+} from "../trajectory.js";
 import { validateEnum, requireString } from "./_validation.js";
 
 const CONFLICT_THRESHOLD = 0.85;
@@ -61,7 +65,8 @@ export const rememberTool = {
 
 export async function handleRemember(
   indexer: IndexMemory,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  trajectory: TrajectoryBuffer = processTrajectoryBuffer,
 ): Promise<string> {
   const contentArg = requireString(
     args.content,
@@ -196,8 +201,7 @@ export async function handleRemember(
   // see the retrieval path that led to this memory. Best-effort — failure
   // here must not break the remember.
   try {
-    const { trajectoryBuffer } = await import("../trajectory.js");
-    const traj = trajectoryBuffer.snapshot(8);
+    const traj = trajectory.snapshot(8);
     if (traj.length > 0) {
       indexer.memoryStore.setTrajectory(id, JSON.stringify(traj));
     }

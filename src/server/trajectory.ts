@@ -28,7 +28,7 @@ const COMPAT_ALIAS_NAMES = new Set<string>([
   "get_indexing_status",
 ]);
 
-class TrajectoryBuffer {
+export class TrajectoryBuffer {
   private entries: TrajectoryEntry[] = [];
 
   record(tool: string, args: Record<string, unknown>, duration_ms: number): void {

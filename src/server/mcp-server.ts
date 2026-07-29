@@ -63,7 +63,7 @@ import {
 import { searchIterativeTool, handleSearchIterative } from "./tools/search-iterative.js";
 import { askTool, handleAsk } from "./tools/ask.js";
 import { patternsTool, handlePatterns } from "./tools/patterns.js";
-import { trajectoryBuffer } from "./trajectory.js";
+import { TrajectoryBuffer, trajectoryBuffer } from "./trajectory.js";
 import { buildHandleUri } from "../storage/handle-store.js";
 import { getGitState } from "../memory/git-state.js";
 import {
@@ -822,7 +822,6 @@ export interface GlobalOwner {
 
 export interface GlobalRuntime {
   readonly pool: IndexerPool;
-  readonly hints: HintEngine;
   close(): void;
 }
 
@@ -833,11 +832,9 @@ export interface GlobalSession {
 
 export function createGlobalRuntime(): GlobalRuntime {
   const pool = new IndexerPool();
-  const hints = new HintEngine();
 
   return {
     pool,
-    hints,
     close: () => pool.close(),
   };
 }
@@ -845,7 +842,9 @@ export function createGlobalRuntime(): GlobalRuntime {
 export async function createGlobalSession(
   runtime: GlobalRuntime,
 ): Promise<GlobalSession> {
-  const { pool, hints } = runtime;
+  const { pool } = runtime;
+  const hints = new HintEngine();
+  const sessionTrajectory = new TrajectoryBuffer();
 
   // Read version from package.json
   let serverVersion = "0.0.0";
@@ -1078,7 +1077,7 @@ export async function createGlobalSession(
           result = handleIndexStatus(indexer);
           break;
         case "remember":
-          result = await handleRemember(indexer, args || {});
+          result = await handleRemember(indexer, args || {}, sessionTrajectory);
           break;
         case "recall":
           result = await handleRecall(indexer, args || {});
@@ -1267,7 +1266,7 @@ export async function createGlobalSession(
           duration_ms: dur,
           size_bucket: sizeBucket,
         });
-        trajectoryBuffer.record(name, (args || {}) as Record<string, unknown>, dur);
+        sessionTrajectory.record(name, (args || {}) as Record<string, unknown>, dur);
       }
 
       trace.end(result.length);

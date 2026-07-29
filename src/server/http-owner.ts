@@ -36,12 +36,38 @@ function closeHttpServer(server: HttpServer): Promise<void> {
   });
 }
 
+const MAX_INITIALIZATION_BYTES = 64 * 1024;
+
+class HttpRequestError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 async function readJsonBody(request: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
+  let size = 0;
   for await (const chunk of request) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buffer.length;
+    if (size > MAX_INITIALIZATION_BYTES) {
+      throw new HttpRequestError(
+        413,
+        -32000,
+        "Initialization request is too large",
+      );
+    }
+    chunks.push(buffer);
   }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new HttpRequestError(400, -32700, "Parse error");
+  }
 }
 
 function sendJsonError(
@@ -71,6 +97,8 @@ export async function startGlobalHttpOwner(
   const path = options.path ?? "/mcp";
   const runtime: GlobalRuntime = createGlobalRuntime();
   const sessions = new Map<string, HttpSession>();
+  const startingSessions = new Set<GlobalSession>();
+  let closing = false;
 
   const httpServer = createServer(async (request, response) => {
     const requestUrl = new URL(
@@ -84,6 +112,11 @@ export async function startGlobalHttpOwner(
     }
 
     try {
+      if (closing) {
+        sendJsonError(response, 503, -32000, "Server is shutting down");
+        return;
+      }
+
       const sessionId = request.headers["mcp-session-id"];
       if (typeof sessionId === "string") {
         const existing = sessions.get(sessionId);
@@ -117,11 +150,18 @@ export async function startGlobalHttpOwner(
       }
 
       const session = await createGlobalSession(runtime);
+      if (closing) {
+        await session.close();
+        sendJsonError(response, 503, -32000, "Server is shutting down");
+        return;
+      }
+      startingSessions.add(session);
       let initializedSessionId: string | undefined;
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: (id) => {
           initializedSessionId = id;
+          startingSessions.delete(session);
           sessions.set(id, { session, transport });
         },
       });
@@ -131,8 +171,8 @@ export async function startGlobalHttpOwner(
         }
       };
 
-      await session.server.connect(transport);
       try {
+        await session.server.connect(transport);
         await transport.handleRequest(request, response, body);
         if (!initializedSessionId) {
           await session.close();
@@ -140,12 +180,19 @@ export async function startGlobalHttpOwner(
       } catch (error) {
         await session.close();
         throw error;
+      } finally {
+        startingSessions.delete(session);
       }
     } catch (error) {
-      logError("Streamable HTTP request failed", error);
       if (!response.headersSent) {
-        sendJsonError(response, 500, -32603, "Internal server error");
+        if (error instanceof HttpRequestError) {
+          sendJsonError(response, error.status, error.code, error.message);
+        } else {
+          logError("Streamable HTTP request failed", error);
+          sendJsonError(response, 500, -32603, "Internal server error");
+        }
       } else if (!response.writableEnded) {
+        logError("Streamable HTTP request failed", error);
         response.end();
       }
     }
@@ -178,14 +225,20 @@ export async function startGlobalHttpOwner(
     close: async () => {
       if (closed) return;
       closed = true;
+      closing = true;
       try {
         const closeListener = closeHttpServer(httpServer);
+        const sessionObjects = new Set([
+          ...Array.from(sessions.values(), ({ session }) => session),
+          ...startingSessions,
+        ]);
         await Promise.all([
           closeListener,
-          ...Array.from(sessions.values(), ({ session }) => session.close()),
+          ...Array.from(sessionObjects, (session) => session.close()),
         ]);
       } finally {
         sessions.clear();
+        startingSessions.clear();
         runtime.close();
       }
     },

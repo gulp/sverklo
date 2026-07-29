@@ -60,6 +60,8 @@ describe("native global Streamable HTTP owner", () => {
 
     const { Indexer } = await import("../indexer/indexer.js");
     const indexSpy = vi.spyOn(Indexer.prototype, "index");
+    const { trajectoryBuffer } = await import("./trajectory.js");
+    trajectoryBuffer.clear();
     const { startGlobalHttpOwner } = await import("./http-owner.js");
     const owner = await startGlobalHttpOwner({ port: 0 });
     const transportA = new StreamableHTTPClientTransport(
@@ -77,8 +79,32 @@ describe("native global Streamable HTTP owner", () => {
       version: "0.1.0",
     });
     let sessionATerminated = false;
+    let ownerClosed = false;
 
     try {
+      const malformed = await fetch(
+        `http://127.0.0.1:${owner.port}/mcp`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{",
+        },
+      );
+      expect(malformed.status).toBe(400);
+      expect(await malformed.json()).toMatchObject({
+        error: { code: -32700 },
+      });
+
+      const oversized = await fetch(
+        `http://127.0.0.1:${owner.port}/mcp`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: " ".repeat(64 * 1024 + 1),
+        },
+      );
+      expect(oversized.status).toBe(413);
+
       await clientA.connect(transportA);
       await clientB.connect(transportB);
       expect(transportA.sessionId).toBeTruthy();
@@ -104,6 +130,18 @@ describe("native global Streamable HTTP owner", () => {
       expect(JSON.stringify(resultA.content)).toContain("tracerAdd");
       expect(JSON.stringify(resultB.content)).toContain("tracerAdd");
       expect(indexSpy).toHaveBeenCalledTimes(1);
+
+      let repeatedA = resultA;
+      for (let i = 0; i < 3; i++) {
+        repeatedA = await clientA.callTool({
+          name: "lookup",
+          arguments: { repo: "fixture", symbol: "tracerAdd" },
+        });
+      }
+      expect(JSON.stringify(repeatedA.content)).toContain(
+        "You've called `lookup` 4 times",
+      );
+      expect(trajectoryBuffer.snapshot()).toEqual([]);
 
       await transportA.terminateSession();
       sessionATerminated = true;
@@ -137,7 +175,14 @@ describe("native global Streamable HTTP owner", () => {
       });
       expect(survivingResult.isError).not.toBe(true);
       expect(JSON.stringify(survivingResult.content)).toContain("tracerAdd");
+      expect(JSON.stringify(survivingResult.content)).not.toContain(
+        "You've called `lookup` 4 times",
+      );
       expect(indexSpy).toHaveBeenCalledTimes(1);
+
+      await owner.close();
+      ownerClosed = true;
+      await expect(clientB.listTools()).rejects.toThrow();
     } finally {
       if (!sessionATerminated) {
         await transportA.terminateSession().catch(() => undefined);
@@ -145,7 +190,7 @@ describe("native global Streamable HTTP owner", () => {
       }
       await transportB.terminateSession().catch(() => undefined);
       await clientB.close().catch(() => undefined);
-      await owner.close();
+      if (!ownerClosed) await owner.close();
       indexSpy.mockRestore();
       global.fetch = originalFetch;
       delete process.env.SVERKLO_EMBEDDING_PROVIDER;
