@@ -820,9 +820,32 @@ export interface GlobalOwner {
   close(): void;
 }
 
-export async function createGlobalOwner(): Promise<GlobalOwner> {
+export interface GlobalRuntime {
+  readonly pool: IndexerPool;
+  readonly hints: HintEngine;
+  close(): void;
+}
+
+export interface GlobalSession {
+  readonly server: Server;
+  close(): Promise<void>;
+}
+
+export function createGlobalRuntime(): GlobalRuntime {
   const pool = new IndexerPool();
   const hints = new HintEngine();
+
+  return {
+    pool,
+    hints,
+    close: () => pool.close(),
+  };
+}
+
+export async function createGlobalSession(
+  runtime: GlobalRuntime,
+): Promise<GlobalSession> {
+  const { pool, hints } = runtime;
 
   // Read version from package.json
   let serverVersion = "0.0.0";
@@ -1282,8 +1305,23 @@ export async function createGlobalOwner(): Promise<GlobalOwner> {
 
   return {
     server,
-    close: () => pool.close(),
+    close: () => server.close(),
   };
+}
+
+export async function createGlobalOwner(): Promise<GlobalOwner> {
+  const runtime = createGlobalRuntime();
+
+  try {
+    const session = await createGlobalSession(runtime);
+    return {
+      server: session.server,
+      close: () => runtime.close(),
+    };
+  } catch (error) {
+    runtime.close();
+    throw error;
+  }
 }
 
 export async function startGlobalMcpServer(): Promise<void> {
