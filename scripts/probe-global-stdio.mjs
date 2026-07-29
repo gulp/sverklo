@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -45,5 +45,9 @@ try {
     }) + "\n",
   );
 } finally {
-  await client.close();
+  try {
+    await client.close();
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 }

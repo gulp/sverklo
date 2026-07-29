@@ -7,7 +7,8 @@ import { log, logError } from "../utils/logger.js";
 interface RepositoryRuntime {
   readonly indexer: Indexer;
   readonly watcher: Watcher;
-  initialIndex: Promise<void>;
+  initialization: Promise<void>;
+  watcherError?: unknown;
   mutationTail: Promise<void>;
 }
 
@@ -83,25 +84,42 @@ export class IndexerPool {
     const config = getProjectConfig(entry.path);
     const indexer = new Indexer(config);
     let repository!: RepositoryRuntime;
-    const watcher = startWatcher(
-      indexer,
-      entry.path,
-      (work) => this.enqueueMutation(repository, work),
-    );
+    let watcher: Watcher;
+    try {
+      watcher = startWatcher(
+        indexer,
+        entry.path,
+        (work) => this.enqueueMutation(repository, work),
+      );
+    } catch (error) {
+      try {
+        indexer.close();
+      } catch (closeError) {
+        throw new AggregateError(
+          [error, closeError],
+          `Failed to start repository "${resolved}"`,
+        );
+      }
+      throw error;
+    }
     repository = {
       indexer,
       watcher,
-      initialIndex: Promise.resolve(),
+      initialization: Promise.resolve(),
       mutationTail: Promise.resolve(),
     };
     this.repositories.set(resolved, repository);
 
     // Start background indexing
     const initialIndex = this.enqueueMutation(repository, () => indexer.index());
-    repository.initialIndex = Promise.all([initialIndex, watcher.ready])
+    const indexed = initialIndex.catch((err) => {
+      logError(`[pool] Indexing failed for "${resolved}"`, err);
+    });
+    repository.initialization = Promise.all([indexed, watcher.ready])
       .then(() => undefined)
       .catch((err) => {
-        logError(`[pool] Indexing failed for "${resolved}"`, err);
+        repository.watcherError = err;
+        logError(`[pool] Repository startup failed for "${resolved}"`, err);
       });
 
     return indexer;
@@ -118,7 +136,7 @@ export class IndexerPool {
   }
 
   /**
-   * Wait for the indexer's initial indexing to complete.
+   * Wait for initial indexing and watcher startup to complete.
    * Returns immediately if the indexer hasn't been created yet (lazy).
    */
   async waitForIndex(repoName?: string): Promise<void> {
@@ -137,7 +155,15 @@ export class IndexerPool {
     }
 
     const repository = this.repositories.get(resolved);
-    if (repository) await repository.initialIndex;
+    if (repository) {
+      await repository.initialization;
+      if (repository.watcherError) {
+        throw new Error(
+          `File watcher failed for repository "${resolved}"`,
+          { cause: repository.watcherError },
+        );
+      }
+    }
   }
 
   listRepos(): string[] {

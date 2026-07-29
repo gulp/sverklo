@@ -69,9 +69,19 @@ export function startWatcher(
     ignoreInitial: true,
     awaitWriteFinish: { stabilityThreshold: 300 },
   });
+  let readySettled = false;
   const ready = new Promise<void>((resolve, reject) => {
-    watcher.once("ready", resolve);
-    watcher.once("error", reject);
+    watcher.once("ready", () => {
+      if (readySettled) return;
+      readySettled = true;
+      resolve();
+    });
+    watcher.on("error", (error) => {
+      logError("File watcher failed", error);
+      if (readySettled) return;
+      readySettled = true;
+      reject(error);
+    });
   });
 
   function handleConfigChange(absolutePath: string) {

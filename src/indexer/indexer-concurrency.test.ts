@@ -93,5 +93,30 @@ describe("Indexer mutation/read concurrency", () => {
     expect(afterNew).toContain("newSymbol");
     expect(afterOld).toContain("No results found");
     expect(afterStatus.embeddings!.chunksEmbedded).toBe(afterStatus.chunkCount);
+
+    vi.spyOn(indexer, "embed").mockRejectedValueOnce(
+      new Error("embedding unavailable"),
+    );
+    writeFileSync(
+      sourcePath,
+      "export function unpublishedSymbol() { return 3; }\n",
+    );
+
+    await expect(
+      indexer.reindexFile(
+        "src/subject.ts",
+        sourcePath,
+        "typescript",
+      ),
+    ).rejects.toThrow("embedding unavailable");
+
+    const afterFailurePublished = await handleLookup(indexer, {
+      symbol: "unpublishedSymbol",
+    });
+    const afterFailurePrevious = await handleLookup(indexer, {
+      symbol: "newSymbol",
+    });
+    expect(afterFailurePublished).toContain("No results found");
+    expect(afterFailurePrevious).toContain("newSymbol");
   });
 });

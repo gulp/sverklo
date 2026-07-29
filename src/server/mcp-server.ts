@@ -278,7 +278,11 @@ export async function startMcpServer(rootPath: string): Promise<void> {
   startHttpServer(indexer);
 
   // Start file watcher
-  startWatcher(indexer, rootPath);
+  const watcher = startWatcher(indexer, rootPath);
+  void watcher.ready.catch(() => {
+    // startWatcher logs the actionable error. Single-project mode keeps
+    // serving the existing index, matching its best-effort index startup.
+  });
 
   // Read version from package.json so we don't ship a stale string
   let serverVersion = "0.0.0";
@@ -1302,9 +1306,13 @@ export async function createGlobalSession(
     }
   });
 
+  let closePromise: Promise<void> | undefined;
   return {
     server,
-    close: () => server.close(),
+    close: () => {
+      closePromise ??= server.close();
+      return closePromise;
+    },
   };
 }
 
@@ -1318,10 +1326,19 @@ export async function createGlobalOwner(): Promise<GlobalOwner> {
       server: session.server,
       close: () => {
         closePromise ??= (async () => {
+          const errors: unknown[] = [];
           try {
             await session.close();
-          } finally {
+          } catch (error) {
+            errors.push(error);
+          }
+          try {
             await runtime.close();
+          } catch (error) {
+            errors.push(error);
+          }
+          if (errors.length > 0) {
+            throw new AggregateError(errors, "Failed to close global owner");
           }
         })();
         return closePromise;
@@ -1336,16 +1353,31 @@ export async function createGlobalOwner(): Promise<GlobalOwner> {
 export async function startGlobalMcpServer(): Promise<void> {
   const owner = await createGlobalOwner();
   const transport = new StdioServerTransport();
-  await owner.server.connect(transport);
+  try {
+    await owner.server.connect(transport);
+  } catch (error) {
+    try {
+      await owner.close();
+    } catch (closeError) {
+      throw new AggregateError(
+        [error, closeError],
+        "Failed to start global MCP server",
+      );
+    }
+    throw error;
+  }
 
   log("MCP server started in global mode (multi-repo)");
 
-  process.on("SIGINT", async () => {
-    await owner.close();
-    process.exit(0);
-  });
-  process.on("SIGTERM", async () => {
-    await owner.close();
-    process.exit(0);
-  });
+  const shutdown = async () => {
+    try {
+      await owner.close();
+      process.exit(0);
+    } catch (error) {
+      logError("Failed to close global MCP server", error);
+      process.exit(1);
+    }
+  };
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
 }

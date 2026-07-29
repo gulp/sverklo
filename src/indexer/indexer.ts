@@ -669,6 +669,7 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
       });
     } catch (err) {
       logError(`Failed to reindex ${relativePath}`, err);
+      throw err;
     }
   }
 

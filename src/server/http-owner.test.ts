@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -40,6 +40,10 @@ describe("native global Streamable HTTP owner", () => {
       }),
     );
 
+    const originalEmbeddingProvider =
+      process.env.SVERKLO_EMBEDDING_PROVIDER;
+    const originalOpenAiKey = process.env.SVERKLO_OPENAI_API_KEY;
+    const originalZillizCompat = process.env.SVERKLO_ZILLIZ_COMPAT;
     process.env.SVERKLO_EMBEDDING_PROVIDER = "openai";
     process.env.SVERKLO_OPENAI_API_KEY = "tracer-test";
     process.env.SVERKLO_ZILLIZ_COMPAT = "1";
@@ -229,7 +233,10 @@ describe("native global Streamable HTTP owner", () => {
       expect(watchedResult).toContain("watchedSymbol");
       expect(reindexSpy).toHaveBeenCalled();
 
-      await owner.close();
+      const firstClose = owner.close();
+      const repeatedClose = owner.close();
+      expect(repeatedClose).toBe(firstClose);
+      await firstClose;
       ownerClosed = true;
       await expect(clientB.listTools()).rejects.toThrow();
       const reindexesAtClose = reindexSpy.mock.calls.length;
@@ -246,13 +253,28 @@ describe("native global Streamable HTTP owner", () => {
       }
       await transportB.terminateSession().catch(() => undefined);
       await clientB.close().catch(() => undefined);
-      if (!ownerClosed) await owner.close();
+      if (!ownerClosed) await owner.close().catch(() => undefined);
       indexSpy.mockRestore();
       reindexSpy.mockRestore();
       global.fetch = originalFetch;
-      delete process.env.SVERKLO_EMBEDDING_PROVIDER;
-      delete process.env.SVERKLO_OPENAI_API_KEY;
-      delete process.env.SVERKLO_ZILLIZ_COMPAT;
+      if (originalEmbeddingProvider === undefined) {
+        delete process.env.SVERKLO_EMBEDDING_PROVIDER;
+      } else {
+        process.env.SVERKLO_EMBEDDING_PROVIDER =
+          originalEmbeddingProvider;
+      }
+      if (originalOpenAiKey === undefined) {
+        delete process.env.SVERKLO_OPENAI_API_KEY;
+      } else {
+        process.env.SVERKLO_OPENAI_API_KEY = originalOpenAiKey;
+      }
+      if (originalZillizCompat === undefined) {
+        delete process.env.SVERKLO_ZILLIZ_COMPAT;
+      } else {
+        process.env.SVERKLO_ZILLIZ_COMPAT = originalZillizCompat;
+      }
+      rmSync(home, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
     }
   }, 30_000);
 });

@@ -178,7 +178,14 @@ export async function startGlobalHttpOwner(
           await session.close();
         }
       } catch (error) {
-        await session.close();
+        try {
+          await session.close();
+        } catch (closeError) {
+          throw new AggregateError(
+            [error, closeError],
+            "Failed to initialize global HTTP session",
+          );
+        }
         throw error;
       } finally {
         startingSessions.delete(session);
@@ -207,7 +214,14 @@ export async function startGlobalHttpOwner(
       });
     });
   } catch (error) {
-    await runtime.close();
+    try {
+      await runtime.close();
+    } catch (closeError) {
+      throw new AggregateError(
+        [error, closeError],
+        "Failed to start global HTTP owner",
+      );
+    }
     throw error;
   }
 
@@ -226,20 +240,27 @@ export async function startGlobalHttpOwner(
       if (closePromise) return closePromise;
       closing = true;
       closePromise = (async () => {
+        const errors: unknown[] = [];
+        const sessionObjects = new Set([
+          ...Array.from(sessions.values(), ({ session }) => session),
+          ...startingSessions,
+        ]);
+        const closeResults = await Promise.allSettled([
+          closeHttpServer(httpServer),
+          ...Array.from(sessionObjects, (session) => session.close()),
+        ]);
+        for (const result of closeResults) {
+          if (result.status === "rejected") errors.push(result.reason);
+        }
+        sessions.clear();
+        startingSessions.clear();
         try {
-          const closeListener = closeHttpServer(httpServer);
-          const sessionObjects = new Set([
-            ...Array.from(sessions.values(), ({ session }) => session),
-            ...startingSessions,
-          ]);
-          await Promise.all([
-            closeListener,
-            ...Array.from(sessionObjects, (session) => session.close()),
-          ]);
-        } finally {
-          sessions.clear();
-          startingSessions.clear();
           await runtime.close();
+        } catch (error) {
+          errors.push(error);
+        }
+        if (errors.length > 0) {
+          throw new AggregateError(errors, "Failed to close global HTTP owner");
         }
       })();
       return closePromise;
@@ -252,8 +273,13 @@ export async function runGlobalHttpOwner(
 ): Promise<void> {
   const owner = await startGlobalHttpOwner(options);
   const shutdown = async () => {
-    await owner.close();
-    process.exit(0);
+    try {
+      await owner.close();
+      process.exit(0);
+    } catch (error) {
+      logError("Failed to close global HTTP owner", error);
+      process.exit(1);
+    }
   };
 
   process.once("SIGINT", () => void shutdown());
