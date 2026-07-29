@@ -48,6 +48,65 @@ vi.mock("./mcp-server.js", async () => {
 });
 
 describe("global HTTP owner shutdown", () => {
+  it("rejects invalid origins before MCP request handling", async () => {
+    shutdownState.runtimeClose.mockResolvedValue();
+    const { startGlobalHttpOwner } = await import("./http-owner.js");
+    const owner = await startGlobalHttpOwner({ port: 0 });
+    const endpoint = `http://127.0.0.1:${owner.port}/mcp`;
+
+    try {
+      for (const origin of [
+        "null",
+        "not an origin",
+        "https://example.com",
+        "http://localhost.example.com",
+        "http://localhost/",
+      ]) {
+        const response = await fetch(endpoint, {
+          method: "GET",
+          headers: { origin },
+        });
+        expect(response.status, origin).toBe(403);
+        await expect(response.json()).resolves.toMatchObject({
+          error: { message: "Invalid Origin header" },
+        });
+      }
+      expect(shutdownState.sessionCloseBehaviors).toHaveLength(0);
+    } finally {
+      await owner.close();
+      shutdownState.runtimeClose.mockReset();
+    }
+  });
+
+  it("accepts absent and loopback origins", async () => {
+    shutdownState.runtimeClose.mockResolvedValue();
+    const { startGlobalHttpOwner } = await import("./http-owner.js");
+    const owner = await startGlobalHttpOwner({ port: 0 });
+    const endpoint = `http://127.0.0.1:${owner.port}/mcp`;
+
+    try {
+      for (const origin of [
+        undefined,
+        "http://localhost",
+        "https://127.0.0.1:444",
+        "http://[::1]",
+      ]) {
+        const response = await fetch(endpoint, {
+          method: "GET",
+          headers: origin === undefined ? undefined : { origin },
+        });
+        expect(response.status, origin).toBe(400);
+        await expect(response.json()).resolves.toMatchObject({
+          error: { message: "Mcp-Session-Id header is required" },
+        });
+      }
+      expect(shutdownState.sessionCloseBehaviors).toHaveLength(0);
+    } finally {
+      await owner.close();
+      shutdownState.runtimeClose.mockReset();
+    }
+  });
+
   it("waits for every session, closes the runtime, and reports all failures", async () => {
     let releaseSlowClose!: () => void;
     const slowCloseReleased = new Promise<void>((resolve) => {

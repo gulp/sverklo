@@ -834,19 +834,48 @@ export interface GlobalSession {
   close(): Promise<void>;
 }
 
+const runtimeOperations = new WeakMap<
+  GlobalRuntime,
+  <T>(work: () => Promise<T>) => Promise<T>
+>();
+
 export function createGlobalRuntime(): GlobalRuntime {
   const pool = new IndexerPool();
+  const activeOperations = new Set<Promise<unknown>>();
+  let closing = false;
+  let closePromise: Promise<void> | undefined;
 
-  return {
+  const runtime: GlobalRuntime = {
     pool,
-    close: () => pool.close(),
+    close: () => {
+      closePromise ??= (async () => {
+        closing = true;
+        await Promise.allSettled(Array.from(activeOperations));
+        await pool.close();
+      })();
+      return closePromise;
+    },
   };
+  runtimeOperations.set(runtime, <T>(work: () => Promise<T>): Promise<T> => {
+    if (closing) {
+      return Promise.reject(new Error("Global runtime is closing"));
+    }
+    const operation = Promise.resolve().then(work);
+    activeOperations.add(operation);
+    const remove = () => activeOperations.delete(operation);
+    void operation.then(remove, remove);
+    return operation;
+  });
+  return runtime;
 }
 
 export async function createGlobalSession(
   runtime: GlobalRuntime,
 ): Promise<GlobalSession> {
   const { pool } = runtime;
+  const runOperation =
+    runtimeOperations.get(runtime) ??
+    (<T>(work: () => Promise<T>): Promise<T> => work());
   const hints = new HintEngine();
   const sessionTrajectory = new TrajectoryBuffer();
 
@@ -993,317 +1022,319 @@ export async function createGlobalSession(
 
   // Handle tool calls — resolve indexer from pool based on `repo` arg
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const rawName = request.params.name;
-    const args = request.params.arguments;
-    const name = resolveToolName(rawName, warnedAliases);
+    return runOperation(async () => {
+      const rawName = request.params.name;
+      const args = request.params.arguments;
+      const name = resolveToolName(rawName, warnedAliases);
 
-    // list_repos doesn't need an indexer
-    if (name === "list_repos") {
-      const result = handleListRepos();
-      if (process.env.SVERKLO_DISABLE_HINTS !== "1") {
-        const argRecord = (args || {}) as Record<string, unknown>;
-        hints.record(name, argRecord);
-      }
-      void track("tool.call", { tool: name, outcome: "ok", duration_ms: 0 });
-      return { content: [{ type: "text", text: result }] };
-    }
-
-    const repoName = (args as Record<string, unknown> | undefined)?.repo as string | undefined;
-
-    const __telemetryStart = Date.now();
-    let __telemetryOutcome: "ok" | "error" | "timeout" = "ok";
-
-    const trace = traceStart(name, (args || {}) as Record<string, unknown>);
-
-    // Issue #39 (HaleTom 2026-05-14): when no repos are registered, the
-    // pool throws "No repositories registered..." which the MCP catch
-    // below converts to `isError: true`. Clients like OpenCode render
-    // that as a generic "Not connected", hiding the actionable
-    // remediation message. For status and list_repos specifically, the
-    // "no repos" state is NOT an error — it's the expected first-run
-    // state. Return the registration hint as a normal text response so
-    // the agent surfaces it.
-    if (
-      (name === "status" || name === "list_repos" || name === "get_indexing_status") &&
-      Object.keys(getRegistry()).length === 0
-    ) {
-      void track("tool.call", { tool: name, outcome: "ok", duration_ms: 0 });
-      const cwd = process.cwd();
-      const hintText =
-        "**Sverklo is running, but no project is indexed yet.**\n\n" +
-        "To get started:\n" +
-        "```bash\n" +
-        "# from inside the project directory\n" +
-        "sverklo register .\n\n" +
-        "# or from anywhere\n" +
-        `sverklo register ${cwd}\n` +
-        "```\n\n" +
-        "Then call `status` again to see the index. " +
-        "The MCP server picks up new registrations without a restart.";
-      return { content: [{ type: "text" as const, text: hintText }] };
-    }
-
-    try {
-      const indexer = pool.getIndexer(repoName);
-
-      // Wait for index on search-like operations
-      const skipWait =
-        name === "status" ||
-        name === "get_indexing_status" ||
-        name === "clear_index" ||
-        name === "index_codebase";
-      if (!skipWait) {
-        await pool.waitForIndex(repoName);
-      }
-
-      let result: string;
-
-      switch (name) {
-        case "context":
-          result = await handleContext(indexer, args || {});
-          break;
-        case "search":
-          result = await handleSearch(indexer, args || {});
-          break;
-        case "overview":
-          result = handleOverview(indexer, args || {});
-          break;
-        case "lookup":
-          result = await handleLookup(indexer, args || {});
-          break;
-        case "refs":
-          result = await handleFindReferences(indexer, args || {});
-          break;
-        case "deps":
-          result = handleDependencies(indexer, args || {});
-          break;
-        case "status":
-          result = handleIndexStatus(indexer);
-          break;
-        case "remember":
-          result = await handleRemember(indexer, args || {}, sessionTrajectory);
-          break;
-        case "recall":
-          result = await handleRecall(indexer, args || {});
-          break;
-        case "forget":
-          result = handleForget(indexer, args || {});
-          break;
-        case "memories":
-          result = handleMemories(indexer, args || {});
-          break;
-        case "ast_grep":
-          result = handleAstGrep(indexer, args || {});
-          break;
-        case "impact":
-          result = handleImpact(indexer, args || {});
-          break;
-        case "audit":
-          result = handleAudit(indexer, args || {});
-          break;
-        case "wakeup":
-          result = handleWakeup(indexer, args || {});
-          break;
-        case "review_diff":
-          result = handleReviewDiff(indexer, args || {});
-          break;
-        case "diff_search":
-          result = await handleDiffSearch(indexer, args || {});
-          break;
-        case "test_map":
-          result = handleTestMap(indexer, args || {});
-          break;
-        case "promote":
-          result = handlePromote(indexer, args || {});
-          break;
-        case "demote":
-          result = handleDemote(indexer, args || {});
-          break;
-        case "clusters":
-          result = handleClusters(indexer, args || {});
-          break;
-        case "pin":
-          result = handlePin(indexer, args || {});
-          break;
-        case "unpin":
-          result = handleUnpin(indexer, args || {});
-          break;
-        case "investigate":
-          result = await handleInvestigate(indexer, args || {});
-          break;
-        case "search_iterative":
-          result = await handleSearchIterative(indexer, args || {});
-          break;
-        case "ask":
-          result = await handleAsk(indexer, args || {});
-          break;
-        case "verify":
-          result = handleVerify(indexer, args || {});
-          break;
-        case "critique":
-          result = handleCritique(indexer, args || {});
-          break;
-        case "concepts":
-          result = await handleConcepts(indexer, args || {});
-          break;
-        case "patterns":
-          result = handlePatterns(indexer, args || {});
-          break;
-        case "grep_results":
-          result = handleGrepResults(args || {});
-          break;
-        case "head_results":
-          result = handleHeadResults(args || {});
-          break;
-        case "ctx_peek":
-          result = handleCtxPeek(args || {});
-          break;
-        case "ctx_slice":
-          result = handleCtxSlice(indexer, args || {});
-          break;
-        case "ctx_grep":
-          result = handleCtxGrep(indexer, args || {});
-          break;
-        case "ctx_stats":
-          result = handleCtxStats(indexer, args || {});
-          break;
-
-        // Zilliz compat aliases
-        case "search_code": {
-          const compatArgs: Record<string, unknown> = {
-            query: (args as Record<string, unknown>)?.query,
-          };
-          const a = (args || {}) as Record<string, unknown>;
-          if (a.path !== undefined) compatArgs.scope = a.path;
-          if (a.limit !== undefined) compatArgs.token_budget = a.limit;
-          if (a.scope !== undefined) compatArgs.scope = a.scope;
-          if (a.token_budget !== undefined) compatArgs.token_budget = a.token_budget;
-          if (a.language !== undefined) compatArgs.language = a.language;
-          if (a.type !== undefined) compatArgs.type = a.type;
-          result = await handleSearch(indexer, compatArgs);
-          break;
+      // list_repos doesn't need an indexer
+      if (name === "list_repos") {
+        const result = handleListRepos();
+        if (process.env.SVERKLO_DISABLE_HINTS !== "1") {
+          const argRecord = (args || {}) as Record<string, unknown>;
+          hints.record(name, argRecord);
         }
-        case "get_indexing_status":
-          result = handleIndexStatus(indexer);
-          break;
-        case "index_codebase": {
-          const status = indexer.getStatus();
-          if (status.indexing) {
-            result =
-              `Indexing already in progress: ${status.progress?.done ?? 0}/` +
-              `${status.progress?.total ?? 0} files. Use get_indexing_status to monitor.`;
-          } else {
-            pool.runMutation(repoName, (repoIndexer) => repoIndexer.index()).catch((err) => {
-              logError("index_codebase: indexing failed", err);
-            });
-            result =
-              `Started indexing ${status.projectName} at ${status.rootPath}. ` +
-              `Use get_indexing_status to monitor progress.`;
-          }
-          break;
-        }
-        case "clear_index": {
-          log("clear_index: wiping index database");
-          const cr2 = await pool.runMutation(repoName, async (repoIndexer) => {
-            const clearResult = repoIndexer.clearIndex();
-            await repoIndexer.index();
-            return clearResult;
-          });
-          if (cr2.failed.length > 0) {
-            // See parallel handler ~500 lines up. Same fix, same honesty.
-            result =
-              `Index database NOT fully deleted (${cr2.failed.length} file(s) locked). ` +
-              `Failed: ${cr2.failed.map((f) => `${f.path} (${f.error.code ?? "ERR"})`).join(", ")}. ` +
-              `A reindex will run anyway but may reuse stale data.`;
-          } else {
-            result =
-              "Index database deleted and reindexed.";
-          }
-          break;
-        }
-
-        default:
-          result = `Unknown tool: ${name}`;
+        void track("tool.call", { tool: name, outcome: "ok", duration_ms: 0 });
+        return { content: [{ type: "text", text: result }] };
       }
 
-      // Hints
-      if (process.env.SVERKLO_DISABLE_HINTS !== "1") {
-        const argRecord = (args || {}) as Record<string, unknown>;
-        hints.record(name, argRecord);
-        const hintBlock = hints.buildHint(name, argRecord);
-        if (hintBlock) result = result + "\n" + hintBlock;
-      }
+      const repoName = (args as Record<string, unknown> | undefined)?.repo as string | undefined;
 
+      const __telemetryStart = Date.now();
+      let __telemetryOutcome: "ok" | "error" | "timeout" = "ok";
+
+      const trace = traceStart(name, (args || {}) as Record<string, unknown>);
+
+      // Issue #39 (HaleTom 2026-05-14): when no repos are registered, the
+      // pool throws "No repositories registered..." which the MCP catch
+      // below converts to `isError: true`. Clients like OpenCode render
+      // that as a generic "Not connected", hiding the actionable
+      // remediation message. For status and list_repos specifically, the
+      // "no repos" state is NOT an error — it's the expected first-run
+      // state. Return the registration hint as a normal text response so
+      // the agent surfaces it.
       if (
-        name === "search" ||
-        name === "refs" ||
-        name === "lookup" ||
-        name === "impact" ||
-        name === "diff_search" ||
-        name === "ast_grep" ||
-        name === "investigate" ||
-        name === "search_iterative" ||
-        name === "context" ||
-        name === "ask"
+        (name === "status" || name === "list_repos" || name === "get_indexing_status") &&
+        Object.keys(getRegistry()).length === 0
       ) {
-        const id = responseStore.set(name, result);
-        // Persistent handle (P1-8) — survives across MCP sessions.
-        const sha = getGitState(indexer.rootPath).sha;
-        const handle = indexer.handleStore.create(name, result, sha);
-        const uri = buildHandleUri(name, handle.id);
-        result = result + `\n\n_response_id: ${id} · handle: ${uri}_`;
+        void track("tool.call", { tool: name, outcome: "ok", duration_ms: 0 });
+        const cwd = process.cwd();
+        const hintText =
+          "**Sverklo is running, but no project is indexed yet.**\n\n" +
+          "To get started:\n" +
+          "```bash\n" +
+          "# from inside the project directory\n" +
+          "sverklo register .\n\n" +
+          "# or from anywhere\n" +
+          `sverklo register ${cwd}\n` +
+          "```\n\n" +
+          "Then call `status` again to see the index. " +
+          "The MCP server picks up new registrations without a restart.";
+        return { content: [{ type: "text" as const, text: hintText }] };
       }
 
-      if (!isCompatAlias(name)) {
-        const dur = Date.now() - __telemetryStart;
-        // Bucketed response size — lets us answer "did flipping `compact`
-        // default actually save tokens?" without recording any content.
-        const sizeBucket =
-          result.length < 500 ? "xs"
-          : result.length < 2_000 ? "s"
-          : result.length < 8_000 ? "m"
-          : result.length < 32_000 ? "l"
-          : "xl";
-        void track("tool.call", {
-          tool: name,
-          outcome: __telemetryOutcome,
-          duration_ms: dur,
-          size_bucket: sizeBucket,
-        });
-        sessionTrajectory.record(name, (args || {}) as Record<string, unknown>, dur);
-      }
+      try {
+        const indexer = pool.getIndexer(repoName);
 
-      trace.end(result.length);
-      logActivity(indexer.rootPath, "tool.call", {
-        tool: name,
-        duration_ms: Date.now() - __telemetryStart,
-      });
+        // Wait for index on search-like operations
+        const skipWait =
+          name === "status" ||
+          name === "get_indexing_status" ||
+          name === "clear_index" ||
+          name === "index_codebase";
+        if (!skipWait) {
+          await pool.waitForIndex(repoName);
+        }
 
-      return {
-        content: [{ type: "text", text: result }],
-      };
-    } catch (err) {
-      __telemetryOutcome = "error";
-      trace.error(err);
-      logActivity(
-        ((): string => { try { return pool.getIndexer(repoName).rootPath; } catch { return "unknown"; } })(),
-        "tool.error",
-        { tool: name, error: err instanceof Error ? err.message : String(err) }
-      );
-      if (!isCompatAlias(name)) {
-        void track("tool.call", {
+        let result: string;
+
+        switch (name) {
+          case "context":
+            result = await handleContext(indexer, args || {});
+            break;
+          case "search":
+            result = await handleSearch(indexer, args || {});
+            break;
+          case "overview":
+            result = handleOverview(indexer, args || {});
+            break;
+          case "lookup":
+            result = await handleLookup(indexer, args || {});
+            break;
+          case "refs":
+            result = await handleFindReferences(indexer, args || {});
+            break;
+          case "deps":
+            result = handleDependencies(indexer, args || {});
+            break;
+          case "status":
+            result = handleIndexStatus(indexer);
+            break;
+          case "remember":
+            result = await handleRemember(indexer, args || {}, sessionTrajectory);
+            break;
+          case "recall":
+            result = await handleRecall(indexer, args || {});
+            break;
+          case "forget":
+            result = handleForget(indexer, args || {});
+            break;
+          case "memories":
+            result = handleMemories(indexer, args || {});
+            break;
+          case "ast_grep":
+            result = handleAstGrep(indexer, args || {});
+            break;
+          case "impact":
+            result = handleImpact(indexer, args || {});
+            break;
+          case "audit":
+            result = handleAudit(indexer, args || {});
+            break;
+          case "wakeup":
+            result = handleWakeup(indexer, args || {});
+            break;
+          case "review_diff":
+            result = handleReviewDiff(indexer, args || {});
+            break;
+          case "diff_search":
+            result = await handleDiffSearch(indexer, args || {});
+            break;
+          case "test_map":
+            result = handleTestMap(indexer, args || {});
+            break;
+          case "promote":
+            result = handlePromote(indexer, args || {});
+            break;
+          case "demote":
+            result = handleDemote(indexer, args || {});
+            break;
+          case "clusters":
+            result = handleClusters(indexer, args || {});
+            break;
+          case "pin":
+            result = handlePin(indexer, args || {});
+            break;
+          case "unpin":
+            result = handleUnpin(indexer, args || {});
+            break;
+          case "investigate":
+            result = await handleInvestigate(indexer, args || {});
+            break;
+          case "search_iterative":
+            result = await handleSearchIterative(indexer, args || {});
+            break;
+          case "ask":
+            result = await handleAsk(indexer, args || {});
+            break;
+          case "verify":
+            result = handleVerify(indexer, args || {});
+            break;
+          case "critique":
+            result = handleCritique(indexer, args || {});
+            break;
+          case "concepts":
+            result = await handleConcepts(indexer, args || {});
+            break;
+          case "patterns":
+            result = handlePatterns(indexer, args || {});
+            break;
+          case "grep_results":
+            result = handleGrepResults(args || {});
+            break;
+          case "head_results":
+            result = handleHeadResults(args || {});
+            break;
+          case "ctx_peek":
+            result = handleCtxPeek(args || {});
+            break;
+          case "ctx_slice":
+            result = handleCtxSlice(indexer, args || {});
+            break;
+          case "ctx_grep":
+            result = handleCtxGrep(indexer, args || {});
+            break;
+          case "ctx_stats":
+            result = handleCtxStats(indexer, args || {});
+            break;
+
+          // Zilliz compat aliases
+          case "search_code": {
+            const compatArgs: Record<string, unknown> = {
+              query: (args as Record<string, unknown>)?.query,
+            };
+            const a = (args || {}) as Record<string, unknown>;
+            if (a.path !== undefined) compatArgs.scope = a.path;
+            if (a.limit !== undefined) compatArgs.token_budget = a.limit;
+            if (a.scope !== undefined) compatArgs.scope = a.scope;
+            if (a.token_budget !== undefined) compatArgs.token_budget = a.token_budget;
+            if (a.language !== undefined) compatArgs.language = a.language;
+            if (a.type !== undefined) compatArgs.type = a.type;
+            result = await handleSearch(indexer, compatArgs);
+            break;
+          }
+          case "get_indexing_status":
+            result = handleIndexStatus(indexer);
+            break;
+          case "index_codebase": {
+            const status = indexer.getStatus();
+            if (status.indexing) {
+              result =
+                `Indexing already in progress: ${status.progress?.done ?? 0}/` +
+                `${status.progress?.total ?? 0} files. Use get_indexing_status to monitor.`;
+            } else {
+              pool.runMutation(repoName, (repoIndexer) => repoIndexer.index()).catch((err) => {
+                logError("index_codebase: indexing failed", err);
+              });
+              result =
+                `Started indexing ${status.projectName} at ${status.rootPath}. ` +
+                `Use get_indexing_status to monitor progress.`;
+            }
+            break;
+          }
+          case "clear_index": {
+            log("clear_index: wiping index database");
+            const cr2 = await pool.runMutation(repoName, async (repoIndexer) => {
+              const clearResult = repoIndexer.clearIndex();
+              await repoIndexer.index();
+              return clearResult;
+            });
+            if (cr2.failed.length > 0) {
+              // See parallel handler ~500 lines up. Same fix, same honesty.
+              result =
+                `Index database NOT fully deleted (${cr2.failed.length} file(s) locked). ` +
+                `Failed: ${cr2.failed.map((f) => `${f.path} (${f.error.code ?? "ERR"})`).join(", ")}. ` +
+                `A reindex will run anyway but may reuse stale data.`;
+            } else {
+              result =
+                "Index database deleted and reindexed.";
+            }
+            break;
+          }
+
+          default:
+            result = `Unknown tool: ${name}`;
+        }
+
+        // Hints
+        if (process.env.SVERKLO_DISABLE_HINTS !== "1") {
+          const argRecord = (args || {}) as Record<string, unknown>;
+          hints.record(name, argRecord);
+          const hintBlock = hints.buildHint(name, argRecord);
+          if (hintBlock) result = result + "\n" + hintBlock;
+        }
+
+        if (
+          name === "search" ||
+          name === "refs" ||
+          name === "lookup" ||
+          name === "impact" ||
+          name === "diff_search" ||
+          name === "ast_grep" ||
+          name === "investigate" ||
+          name === "search_iterative" ||
+          name === "context" ||
+          name === "ask"
+        ) {
+          const id = responseStore.set(name, result);
+          // Persistent handle (P1-8) — survives across MCP sessions.
+          const sha = getGitState(indexer.rootPath).sha;
+          const handle = indexer.handleStore.create(name, result, sha);
+          const uri = buildHandleUri(name, handle.id);
+          result = result + `\n\n_response_id: ${id} · handle: ${uri}_`;
+        }
+
+        if (!isCompatAlias(name)) {
+          const dur = Date.now() - __telemetryStart;
+          // Bucketed response size — lets us answer "did flipping `compact`
+          // default actually save tokens?" without recording any content.
+          const sizeBucket =
+            result.length < 500 ? "xs"
+            : result.length < 2_000 ? "s"
+            : result.length < 8_000 ? "m"
+            : result.length < 32_000 ? "l"
+            : "xl";
+          void track("tool.call", {
+            tool: name,
+            outcome: __telemetryOutcome,
+            duration_ms: dur,
+            size_bucket: sizeBucket,
+          });
+          sessionTrajectory.record(name, (args || {}) as Record<string, unknown>, dur);
+        }
+
+        trace.end(result.length);
+        logActivity(indexer.rootPath, "tool.call", {
           tool: name,
-          outcome: "error",
           duration_ms: Date.now() - __telemetryStart,
         });
+
+        return {
+          content: [{ type: "text", text: result }],
+        };
+      } catch (err) {
+        __telemetryOutcome = "error";
+        trace.error(err);
+        logActivity(
+          ((): string => { try { return pool.getIndexer(repoName).rootPath; } catch { return "unknown"; } })(),
+          "tool.error",
+          { tool: name, error: err instanceof Error ? err.message : String(err) }
+        );
+        if (!isCompatAlias(name)) {
+          void track("tool.call", {
+            tool: name,
+            outcome: "error",
+            duration_ms: Date.now() - __telemetryStart,
+          });
+        }
+        const message = err instanceof Error ? err.message : "Unknown error";
+        logError(`Tool ${name} failed`, err);
+        return {
+          content: [{ type: "text", text: `Error: ${message}` }],
+          isError: true,
+        };
       }
-      const message = err instanceof Error ? err.message : "Unknown error";
-      logError(`Tool ${name} failed`, err);
-      return {
-        content: [{ type: "text", text: `Error: ${message}` }],
-        isError: true,
-      };
-    }
+    });
   });
 
   let closePromise: Promise<void> | undefined;

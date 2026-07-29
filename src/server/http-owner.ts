@@ -84,6 +84,22 @@ function sendJsonError(
   }));
 }
 
+function isAllowedOrigin(origin: string | undefined): boolean {
+  if (origin === undefined) return true;
+  try {
+    const url = new URL(origin);
+    if (url.origin !== origin) return false;
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    return (
+      url.hostname === "localhost" ||
+      url.hostname === "127.0.0.1" ||
+      url.hostname === "[::1]"
+    );
+  } catch {
+    return false;
+  }
+}
+
 interface HttpSession {
   readonly session: GlobalSession;
   readonly transport: StreamableHTTPServerTransport;
@@ -108,6 +124,11 @@ export async function startGlobalHttpOwner(
 
     if (requestUrl.pathname !== path) {
       response.writeHead(404).end("Not found");
+      return;
+    }
+
+    if (!isAllowedOrigin(request.headers.origin)) {
+      sendJsonError(response, 403, -32000, "Invalid Origin header");
       return;
     }
 
