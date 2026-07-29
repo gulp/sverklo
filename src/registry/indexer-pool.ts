@@ -1,15 +1,33 @@
 import { Indexer } from "../indexer/indexer.js";
+import { startWatcher, type Watcher } from "../indexer/watcher.js";
 import { getProjectConfig } from "../utils/config.js";
 import { getRegistry, type RegistryEntry } from "./registry.js";
 import { log, logError } from "../utils/logger.js";
+
+interface RepositoryRuntime {
+  readonly indexer: Indexer;
+  readonly watcher: Watcher;
+  initialIndex: Promise<void>;
+  mutationTail: Promise<void>;
+}
 
 /**
  * Manages multiple Indexer instances (one per registered repo).
  * Indexers are lazily created on first access and cached for reuse.
  */
 export class IndexerPool {
-  private indexers: Map<string, Indexer> = new Map();
-  private indexPromises: Map<string, Promise<void>> = new Map();
+  private repositories: Map<string, RepositoryRuntime> = new Map();
+  private closing = false;
+  private closePromise?: Promise<void>;
+
+  private enqueueMutation<T>(
+    repository: RepositoryRuntime,
+    work: () => Promise<T> | T,
+  ): Promise<T> {
+    const next = repository.mutationTail.then(work, work);
+    repository.mutationTail = next.then(() => undefined, () => undefined);
+    return next;
+  }
 
   /**
    * Get an Indexer for the given repo name.
@@ -19,6 +37,9 @@ export class IndexerPool {
    * - If repoName is omitted and multiple repos exist, throws with guidance.
    */
   getIndexer(repoName?: string): Indexer {
+    if (this.closing) {
+      throw new Error("Indexer pool is closing");
+    }
     const repos = getRegistry();
     const repoNames = Object.keys(repos);
 
@@ -52,23 +73,48 @@ export class IndexerPool {
     }
 
     // Return cached indexer if available
-    if (this.indexers.has(resolved)) {
-      return this.indexers.get(resolved)!;
+    const cached = this.repositories.get(resolved);
+    if (cached) {
+      return cached.indexer;
     }
 
     // Lazy-create the indexer
     log(`[pool] Creating indexer for repo "${resolved}" at ${entry.path}`);
     const config = getProjectConfig(entry.path);
     const indexer = new Indexer(config);
-    this.indexers.set(resolved, indexer);
+    let repository!: RepositoryRuntime;
+    const watcher = startWatcher(
+      indexer,
+      entry.path,
+      (work) => this.enqueueMutation(repository, work),
+    );
+    repository = {
+      indexer,
+      watcher,
+      initialIndex: Promise.resolve(),
+      mutationTail: Promise.resolve(),
+    };
+    this.repositories.set(resolved, repository);
 
     // Start background indexing
-    const indexPromise = indexer.index().catch((err) => {
-      logError(`[pool] Indexing failed for "${resolved}"`, err);
-    });
-    this.indexPromises.set(resolved, indexPromise);
+    const initialIndex = this.enqueueMutation(repository, () => indexer.index());
+    repository.initialIndex = Promise.all([initialIndex, watcher.ready])
+      .then(() => undefined)
+      .catch((err) => {
+        logError(`[pool] Indexing failed for "${resolved}"`, err);
+      });
 
     return indexer;
+  }
+
+  runMutation<T>(
+    repoName: string | undefined,
+    work: (indexer: Indexer) => Promise<T> | T,
+  ): Promise<T> {
+    this.getIndexer(repoName);
+    const resolved = this.resolveRepoName(repoName);
+    const repository = this.repositories.get(resolved)!;
+    return this.enqueueMutation(repository, () => work(repository.indexer));
   }
 
   /**
@@ -90,20 +136,60 @@ export class IndexerPool {
       return;
     }
 
-    const promise = this.indexPromises.get(resolved);
-    if (promise) await promise;
+    const repository = this.repositories.get(resolved);
+    if (repository) await repository.initialIndex;
   }
 
   listRepos(): string[] {
     return Object.keys(getRegistry());
   }
 
-  close(): void {
-    for (const [name, indexer] of this.indexers) {
-      log(`[pool] Closing indexer for "${name}"`);
-      indexer.close();
-    }
-    this.indexers.clear();
-    this.indexPromises.clear();
+  private resolveRepoName(repoName?: string): string {
+    if (repoName) return repoName;
+    const repoNames = Object.keys(getRegistry());
+    if (repoNames.length === 1) return repoNames[0];
+    throw new Error("Cannot resolve repository name");
+  }
+
+  async close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    this.closing = true;
+    this.closePromise = (async () => {
+      const errors: unknown[] = [];
+      const watcherResults = await Promise.allSettled(
+        Array.from(
+          this.repositories.values(),
+          ({ watcher }) => watcher.close(),
+        ),
+      );
+      for (const result of watcherResults) {
+        if (result.status === "rejected") errors.push(result.reason);
+      }
+
+      const mutationResults = await Promise.allSettled(
+        Array.from(
+          this.repositories.values(),
+          ({ mutationTail }) => mutationTail,
+        ),
+      );
+      for (const result of mutationResults) {
+        if (result.status === "rejected") errors.push(result.reason);
+      }
+
+      for (const [name, { indexer }] of this.repositories) {
+        log(`[pool] Closing indexer for "${name}"`);
+        try {
+          indexer.close();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      this.repositories.clear();
+
+      if (errors.length > 0) {
+        throw new AggregateError(errors, "Failed to close indexer pool");
+      }
+    })();
+    return this.closePromise;
   }
 }

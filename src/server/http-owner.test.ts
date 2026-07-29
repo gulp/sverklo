@@ -21,8 +21,9 @@ describe("native global Streamable HTTP owner", () => {
     testState.home = home;
     const repo = mkdtempSync(join(tmpdir(), "sverklo-http-owner-repo-"));
     mkdirSync(join(repo, "src"));
+    const sourcePath = join(repo, "src", "math.ts");
     writeFileSync(
-      join(repo, "src", "math.ts"),
+      sourcePath,
       "export function tracerAdd(a: number, b: number) { return a + b; }\n",
     );
     mkdirSync(join(home, ".sverklo"), { recursive: true });
@@ -41,6 +42,7 @@ describe("native global Streamable HTTP owner", () => {
 
     process.env.SVERKLO_EMBEDDING_PROVIDER = "openai";
     process.env.SVERKLO_OPENAI_API_KEY = "tracer-test";
+    process.env.SVERKLO_ZILLIZ_COMPAT = "1";
     const originalFetch = global.fetch;
     global.fetch = vi.fn(async (input, init) => {
       if (String(input).startsWith("https://api.openai.com/")) {
@@ -59,7 +61,21 @@ describe("native global Streamable HTTP owner", () => {
     }) as typeof fetch;
 
     const { Indexer } = await import("../indexer/indexer.js");
-    const indexSpy = vi.spyOn(Indexer.prototype, "index");
+    const originalIndex = Indexer.prototype.index;
+    let activeIndexes = 0;
+    let maxActiveIndexes = 0;
+    const indexSpy = vi.spyOn(Indexer.prototype, "index").mockImplementation(
+      async function (this: Indexer) {
+        activeIndexes++;
+        maxActiveIndexes = Math.max(maxActiveIndexes, activeIndexes);
+        try {
+          await originalIndex.call(this);
+        } finally {
+          activeIndexes--;
+        }
+      },
+    );
+    const reindexSpy = vi.spyOn(Indexer.prototype, "reindexFile");
     const { trajectoryBuffer } = await import("./trajectory.js");
     trajectoryBuffer.clear();
     const { startGlobalHttpOwner } = await import("./http-owner.js");
@@ -131,6 +147,22 @@ describe("native global Streamable HTTP owner", () => {
       expect(JSON.stringify(resultB.content)).toContain("tracerAdd");
       expect(indexSpy).toHaveBeenCalledTimes(1);
 
+      maxActiveIndexes = 0;
+      const [clearA, clearB] = await Promise.all([
+        clientA.callTool({
+          name: "clear_index",
+          arguments: { repo: "fixture" },
+        }),
+        clientB.callTool({
+          name: "clear_index",
+          arguments: { repo: "fixture" },
+        }),
+      ]);
+      expect(clearA.isError).not.toBe(true);
+      expect(clearB.isError).not.toBe(true);
+      expect(maxActiveIndexes).toBe(1);
+      expect(indexSpy).toHaveBeenCalledTimes(3);
+
       let repeatedA = resultA;
       for (let i = 0; i < 3; i++) {
         repeatedA = await clientA.callTool({
@@ -178,11 +210,35 @@ describe("native global Streamable HTTP owner", () => {
       expect(JSON.stringify(survivingResult.content)).not.toContain(
         "You've called `lookup` 4 times",
       );
-      expect(indexSpy).toHaveBeenCalledTimes(1);
+      expect(indexSpy).toHaveBeenCalledTimes(3);
+
+      writeFileSync(
+        sourcePath,
+        "export function watchedSymbol() { return 42; }\n",
+      );
+      let watchedResult = "";
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const response = await clientB.callTool({
+          name: "lookup",
+          arguments: { repo: "fixture", symbol: "watchedSymbol" },
+        });
+        watchedResult = JSON.stringify(response.content);
+        if (watchedResult.includes("watchedSymbol")) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      expect(watchedResult).toContain("watchedSymbol");
+      expect(reindexSpy).toHaveBeenCalled();
 
       await owner.close();
       ownerClosed = true;
       await expect(clientB.listTools()).rejects.toThrow();
+      const reindexesAtClose = reindexSpy.mock.calls.length;
+      writeFileSync(
+        sourcePath,
+        "export function afterOwnerClose() { return 7; }\n",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      expect(reindexSpy).toHaveBeenCalledTimes(reindexesAtClose);
     } finally {
       if (!sessionATerminated) {
         await transportA.terminateSession().catch(() => undefined);
@@ -192,9 +248,11 @@ describe("native global Streamable HTTP owner", () => {
       await clientB.close().catch(() => undefined);
       if (!ownerClosed) await owner.close();
       indexSpy.mockRestore();
+      reindexSpy.mockRestore();
       global.fetch = originalFetch;
       delete process.env.SVERKLO_EMBEDDING_PROVIDER;
       delete process.env.SVERKLO_OPENAI_API_KEY;
+      delete process.env.SVERKLO_ZILLIZ_COMPAT;
     }
   }, 30_000);
 });

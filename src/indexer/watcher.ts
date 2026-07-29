@@ -3,9 +3,14 @@ import { basename, relative } from "node:path";
 import { detectLanguage } from "../types/index.js";
 import { createIgnoreFilter } from "../utils/ignore.js";
 import { loadSverkloConfig } from "../utils/config-file.js";
-import { log } from "../utils/logger.js";
+import { log, logError } from "../utils/logger.js";
 import { toForwardSlashes } from "./file-discovery.js";
 import type { Indexer } from "./indexer.js";
+
+export interface Watcher {
+  readonly ready: Promise<void>;
+  close(): Promise<void>;
+}
 
 /**
  * Finding 5: every relativePath the watcher hands to the indexer must
@@ -21,7 +26,11 @@ function relForward(rootPath: string, absolutePath: string): string {
 /** File names that, when changed, should trigger a full reindex. */
 const CONFIG_FILES = new Set([".sverklo.yaml", ".sverklo.yml"]);
 
-export function startWatcher(indexer: Indexer, rootPath: string): void {
+export function startWatcher(
+  indexer: Indexer,
+  rootPath: string,
+  enqueueMutation?: (work: () => Promise<void> | void) => Promise<void>,
+): Watcher {
   const ignoreFilter = createIgnoreFilter(rootPath);
 
   // Debounce map: path -> timeout
@@ -36,7 +45,8 @@ export function startWatcher(indexer: Indexer, rootPath: string): void {
   // backpressure gap. We serialize through a single Promise chain so
   // ONNX sees one call at a time but no events are dropped.
   let queueTail: Promise<void> = Promise.resolve();
-  function enqueueReindex(work: () => Promise<void>): Promise<void> {
+  function enqueueReindex(work: () => Promise<void> | void): Promise<void> {
+    if (enqueueMutation) return enqueueMutation(work);
     const next = queueTail.then(work, work);
     queueTail = next.catch(() => {});
     return next;
@@ -59,14 +69,15 @@ export function startWatcher(indexer: Indexer, rootPath: string): void {
     ignoreInitial: true,
     awaitWriteFinish: { stabilityThreshold: 300 },
   });
+  const ready = new Promise<void>((resolve, reject) => {
+    watcher.once("ready", resolve);
+    watcher.once("error", reject);
+  });
 
   function handleConfigChange(absolutePath: string) {
     const rel = relForward(rootPath, absolutePath);
     log(`Config file changed: ${rel} — triggering full reindex`);
     indexer.invalidateFreshnessCache();
-
-    // Reload the config on the indexer
-    indexer.sverkloConfig = loadSverkloConfig(rootPath);
 
     // Debounce config-triggered reindex
     const existing = pending.get("__config__");
@@ -76,7 +87,12 @@ export function startWatcher(indexer: Indexer, rootPath: string): void {
       "__config__",
       setTimeout(() => {
         pending.delete("__config__");
-        enqueueReindex(() => indexer.index());
+        void enqueueReindex(async () => {
+          indexer.sverkloConfig = loadSverkloConfig(rootPath);
+          await indexer.index();
+        }).catch((error) => {
+          logError("Config-triggered reindex failed", error);
+        });
       }, DEBOUNCE_MS)
     );
   }
@@ -106,7 +122,11 @@ export function startWatcher(indexer: Indexer, rootPath: string): void {
       setTimeout(() => {
         pending.delete(rel);
         log(`File changed: ${rel}`);
-        enqueueReindex(() => indexer.reindexFile(rel, absolutePath, lang));
+        void enqueueReindex(
+          () => indexer.reindexFile(rel, absolutePath, lang),
+        ).catch((error) => {
+          logError(`File reindex failed: ${rel}`, error);
+        });
       }, DEBOUNCE_MS)
     );
   }
@@ -124,8 +144,22 @@ export function startWatcher(indexer: Indexer, rootPath: string): void {
 
     log(`File removed: ${rel}`);
     indexer.invalidateFreshnessCache();
-    indexer.removeFile(rel);
+    void enqueueReindex(() => {
+      indexer.removeFile(rel);
+    }).catch((error) => {
+      logError(`File removal from index failed: ${rel}`, error);
+    });
   });
 
   log("File watcher started");
+
+  return {
+    ready,
+    close: async () => {
+      for (const timeout of pending.values()) clearTimeout(timeout);
+      pending.clear();
+      await watcher.close();
+      await queueTail;
+    },
+  };
 }

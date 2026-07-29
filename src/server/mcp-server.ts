@@ -817,12 +817,12 @@ function injectRepoParam<T extends { name: string; description: string; inputSch
 
 export interface GlobalOwner {
   server: Server;
-  close(): void;
+  close(): Promise<void>;
 }
 
 export interface GlobalRuntime {
   readonly pool: IndexerPool;
-  close(): void;
+  close(): Promise<void>;
 }
 
 export interface GlobalSession {
@@ -1189,7 +1189,7 @@ export async function createGlobalSession(
               `Indexing already in progress: ${status.progress?.done ?? 0}/` +
               `${status.progress?.total ?? 0} files. Use get_indexing_status to monitor.`;
           } else {
-            indexer.index().catch((err) => {
+            pool.runMutation(repoName, (repoIndexer) => repoIndexer.index()).catch((err) => {
               logError("index_codebase: indexing failed", err);
             });
             result =
@@ -1200,7 +1200,11 @@ export async function createGlobalSession(
         }
         case "clear_index": {
           log("clear_index: wiping index database");
-          const cr2 = indexer.clearIndex();
+          const cr2 = await pool.runMutation(repoName, async (repoIndexer) => {
+            const clearResult = repoIndexer.clearIndex();
+            await repoIndexer.index();
+            return clearResult;
+          });
           if (cr2.failed.length > 0) {
             // See parallel handler ~500 lines up. Same fix, same honesty.
             result =
@@ -1209,12 +1213,8 @@ export async function createGlobalSession(
               `A reindex will run anyway but may reuse stale data.`;
           } else {
             result =
-              "Index database deleted. Reindexing started in the background — " +
-              "use get_indexing_status to monitor progress.";
+              "Index database deleted and reindexed.";
           }
-          indexer.index().catch((err) => {
-            logError("clear_index: reindex failed", err);
-          });
           break;
         }
 
@@ -1313,12 +1313,22 @@ export async function createGlobalOwner(): Promise<GlobalOwner> {
 
   try {
     const session = await createGlobalSession(runtime);
+    let closePromise: Promise<void> | undefined;
     return {
       server: session.server,
-      close: () => runtime.close(),
+      close: () => {
+        closePromise ??= (async () => {
+          try {
+            await session.close();
+          } finally {
+            await runtime.close();
+          }
+        })();
+        return closePromise;
+      },
     };
   } catch (error) {
-    runtime.close();
+    await runtime.close();
     throw error;
   }
 }
@@ -1330,12 +1340,12 @@ export async function startGlobalMcpServer(): Promise<void> {
 
   log("MCP server started in global mode (multi-repo)");
 
-  process.on("SIGINT", () => {
-    owner.close();
+  process.on("SIGINT", async () => {
+    await owner.close();
     process.exit(0);
   });
-  process.on("SIGTERM", () => {
-    owner.close();
+  process.on("SIGTERM", async () => {
+    await owner.close();
     process.exit(0);
   });
 }

@@ -207,14 +207,14 @@ export async function startGlobalHttpOwner(
       });
     });
   } catch (error) {
-    runtime.close();
+    await runtime.close();
     throw error;
   }
 
   const address = httpServer.address();
   const boundPort =
     address && typeof address === "object" ? address.port : port;
-  let closed = false;
+  let closePromise: Promise<void> | undefined;
 
   log(`Global MCP owner listening at http://${host}:${boundPort}${path}`);
 
@@ -222,25 +222,27 @@ export async function startGlobalHttpOwner(
     host,
     port: boundPort,
     path,
-    close: async () => {
-      if (closed) return;
-      closed = true;
+    close: () => {
+      if (closePromise) return closePromise;
       closing = true;
-      try {
-        const closeListener = closeHttpServer(httpServer);
-        const sessionObjects = new Set([
-          ...Array.from(sessions.values(), ({ session }) => session),
-          ...startingSessions,
-        ]);
-        await Promise.all([
-          closeListener,
-          ...Array.from(sessionObjects, (session) => session.close()),
-        ]);
-      } finally {
-        sessions.clear();
-        startingSessions.clear();
-        runtime.close();
-      }
+      closePromise = (async () => {
+        try {
+          const closeListener = closeHttpServer(httpServer);
+          const sessionObjects = new Set([
+            ...Array.from(sessions.values(), ({ session }) => session),
+            ...startingSessions,
+          ]);
+          await Promise.all([
+            closeListener,
+            ...Array.from(sessionObjects, (session) => session.close()),
+          ]);
+        } finally {
+          sessions.clear();
+          startingSessions.clear();
+          await runtime.close();
+        }
+      })();
+      return closePromise;
     },
   };
 }
