@@ -1,6 +1,8 @@
 # Sverklo Index Format
 
-_Status: stable for 0.2.x. Breaking changes will bump the `schema_version` row in the `meta` table and trigger a full rebuild on load._
+_Status: internal and versioned. Stored-data changes bump the `data_version`
+row in the `meta` table and run an explicit migration on `Indexer`
+construction._
 
 This document explains how sverklo indexes your code on disk so you can reason about its footprint, extend it, or audit it. If you're just using sverklo, you don't need to read this. If you care whether a 50k-file monorepo will fit on your laptop, or whether the on-disk format is auditable, read on.
 
@@ -15,7 +17,8 @@ For each project, sverklo builds a single SQLite database at:
 One file, no sidecars beyond SQLite's `-wal` and `-shm`. Everything — file metadata, parsed symbols, vector embeddings, the dependency graph, PageRank scores, saved memories, telemetry state — lives in this database. SQLite was chosen over a custom binary format for three reasons:
 
 1. **Auditability.** Any user can open the database with `sqlite3` and see exactly what sverklo knows about their code.
-2. **Zero dependencies beyond `better-sqlite3`.** No custom serialization, no bespoke mmap layer, no schema drift between versions of the tool.
+2. **Built-in storage binding.** Sverklo uses Node's built-in `node:sqlite`
+   binding, with no external database service or native SQLite package.
 3. **Crash safety.** SQLite's WAL mode gives us atomic writes and cheap rollback without us writing a single line of crash-recovery code.
 
 Total DB size scales roughly linearly at ~15 KB per source file on mixed-language repos. A 5k-file monorepo lands around 70 MB; react (4,368 files) comes in at 67 MB. The dominant cost is embeddings (4 bytes × 384 dims × chunks ≈ 1.5 KB per chunk).
@@ -25,29 +28,28 @@ Total DB size scales roughly linearly at ~15 KB per source file on mixed-languag
 | Table            | Purpose                                                                 |
 |------------------|-------------------------------------------------------------------------|
 | `meta`           | Schema version, project metadata, last-full-index timestamp            |
-| `files`          | One row per source file: path, lang, mtime, sha, line count, file rank |
-| `symbols`        | Parsed symbols (functions, classes, types, methods) with spans         |
-| `symbol_refs`    | Edges in the call/reference graph: caller symbol → target name         |
-| `chunks`         | Parsed code chunks sized for the embedding model                       |
-| `embeddings`     | Dense vectors for each chunk (384-dim float32)                         |
-| `fts_chunks`     | SQLite FTS5 virtual table for BM25 over chunk text                     |
-| `imports`        | File-level import edges: file → imported path/symbol                   |
-| `file_graph`     | Adjacency list used by PageRank over files                             |
-| `memories`       | Persistent memory rows with tier, git SHA, staleness flags             |
-| `memory_ix`      | FTS5 index over memory content for `recall`                            |
-| `watchpoints`    | Last-known mtimes used by the file watcher to drive incremental updates |
+| `files`          | One row per source file: path, language, hash, mtime, size, and PageRank |
+| `chunks`         | Parsed code and documentation chunks, including symbol spans             |
+| `embeddings`     | Dense vectors keyed to chunks                                             |
+| `dependencies`   | File-level dependency graph edges                                         |
+| `symbol_refs`    | Symbol-reference edges: source chunk → target name                        |
+| `chunks_fts`     | SQLite FTS5 virtual table over chunk names, content, and descriptions     |
+| `memories`       | Bi-temporal memories with tier, git state, and supersession metadata       |
+| `memory_embeddings` | Dense vectors for memories                                            |
+| `memories_fts`   | SQLite FTS5 virtual table for memory recall                               |
 
-Full DDL lives in `src/storage/schema.ts`.
+The current DDL and data-version migrations live in
+`src/storage/database.ts`.
 
 ## Parsing
 
-Source files are parsed with **tree-sitter** grammars for the 10 supported languages (ts, js, python, go, rust, java, c, cpp, ruby, php). Each parser emits:
+Source files are parsed by the built-in language parsers. Tree-sitter is an
+opt-in path for supported languages after `sverklo grammars install`; the
+default parser remains available as the fallback. Each parser emits:
 
 - A flat list of symbol definitions with their AST spans
 - A list of reference sites (call expressions, type references, imports)
 - A list of import statements for building the file-level dependency graph
-
-Tree-sitter was chosen because it's incremental, it's fast enough to run on every file watch event, and it produces structured output that survives partial/malformed code — important because sverklo runs while you're still editing.
 
 Chunking happens at the symbol boundary where possible and falls back to a sliding window (with overlap) for files that don't yield usable symbol spans. The chunker targets ~400 tokens per chunk for the embedding model.
 
@@ -94,25 +96,41 @@ The memory table is intentionally narrow. We do not store embeddings for memorie
 
 ## Incremental Updates
 
-The file watcher (`chokidar`) emits add/change/unlink events. Each event triggers:
+The file watcher (`chokidar`) treats add, change, and unlink events as advisory
+triggers. Source-file add/change work is queued through the repository runtime;
+configuration-file changes request a serialized full index. Unlinks remove the
+file from the index through the same queue.
 
-1. **Fast path**: mtime comparison against `watchpoints` — skip if unchanged.
-2. **Reparse** the file via tree-sitter.
-3. **Upsert** into `files` / `symbols` / `imports` / `chunks`.
-4. **Re-embed** only the chunks whose text changed (content-hashed).
-5. **Re-rank**: PageRank is recomputed lazily. Small edits don't trigger a full recompute; batched changes (>50 files in a 5s window) do.
+For a source-file add or change, sverklo reads and parses the file, batches its
+embedding request, and waits for every vector before publishing. One SQLite
+transaction then replaces the file's chunks and symbol references, rebuilds its
+outgoing graph edges, and inserts the matching embeddings. Readers keep seeing
+the previous complete file snapshot until that transaction commits. If parsing,
+embedding, or publication fails, the watcher reports the error and the old
+snapshot remains available.
 
-Incremental indexing is what makes sverklo usable for daily work — a single-file edit is <10 ms from fs event to updated database.
+The watcher does not expose an acknowledgement fence and does not promise event
+counts, names, or latency across platforms. Correctness tests therefore prove
+atomic publication at the application-owned `reindexFile()` seam and test
+watcher-driven visibility separately as an eventual integration behavior.
 
 ## Access Patterns and Concurrency
 
-Sverklo opens the database in WAL mode with `synchronous=NORMAL`. This gives us:
+Sverklo opens each repository database in WAL mode with
+`synchronous=NORMAL`. SQLite transactions keep readers on a complete committed
+snapshot while a file update is published.
 
-- Readers (query tools) never block writers (indexer, memory writes)
-- Writers never block readers
-- A crash during a write cannot corrupt the database — the worst case is a rollback of the in-flight transaction
+In global mode, one owner-scoped `IndexerPool` lazily creates and reuses one
+`Indexer` and one watcher per registered repository. Initial indexing,
+watcher-driven changes, and explicit mutation tools share a serialized promise
+queue per repository. Different repositories do not share a global mutation
+queue.
 
-Only one sverklo process per project directory should be writing at a time. The MCP server enforces this with a lockfile at `~/.sverklo/<project-hash>/index.lock`. A second invocation on the same project fails fast with a clear error instead of silently corrupting the index.
+Global MCP sessions share that pool while retaining independent SDK server and
+transport state. During shutdown, the owner rejects new tool operations, drains
+active handlers, closes watchers, waits for queued repository mutations, and
+then closes the indexers. This is an in-process ownership guarantee; sverklo
+does not currently enforce a cross-process writer lockfile.
 
 ## On-Disk Layout (real numbers)
 
@@ -128,23 +146,32 @@ Embeddings dominate. If you need a smaller footprint and can accept worse semant
 
 ## Extending
 
-The schema is stable for 0.2.x but additive changes are always safe: add a column, add a table, bump `meta.schema_version`. Destructive changes (dropping columns, renaming tables) trigger a full reindex on the next server start — sverklo compares `meta.schema_version` on load and wipes-and-rebuilds if the running binary expects a newer version than the database was built with.
+Schema creation and additive column migrations are idempotent. When a release
+changes the meaning of stored data, it increments `CURRENT_DATA_VERSION` and
+adds an explicit migration in `Indexer.runDataMigrations()`. A migration may
+repair rows directly or invalidate file metadata so the normal incremental
+index pass reparses affected files. There is no generic
+"schema mismatch means wipe the database" path.
 
 If you want to build a tool on top of the index, open the database read-only:
 
 ```js
-import Database from "better-sqlite3";
-const db = new Database("~/.sverklo/<project-hash>/index.db", { readonly: true });
+import { DatabaseSync } from "node:sqlite";
+const db = new DatabaseSync("~/.sverklo/<project-hash>/index.db", {
+  readOnly: true,
+});
 const topFiles = db
-  .prepare("SELECT path, file_rank FROM files ORDER BY file_rank DESC LIMIT 20")
+  .prepare("SELECT path, pagerank FROM files ORDER BY pagerank DESC LIMIT 20")
   .all();
 ```
 
-No API stability guarantees on the SQL shape yet, but the meta table always knows what version it is. That's enough for defensive consumers.
+There are no API stability guarantees on the SQL shape. Defensive consumers
+should read the `data_version` value from `meta` and open the database
+read-only.
 
 ## Further reading
 
-- `src/storage/schema.ts` — DDL and migration logic
+- `src/storage/database.ts` — DDL and data-version migration logic
 - `src/search/hybrid.ts` — RRF fusion and PageRank boost
 - `src/indexer/indexer.ts` — the top-level indexer loop
 - `src/memory/store.ts` — the memory layer

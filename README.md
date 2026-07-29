@@ -516,6 +516,40 @@ Output lands in `benchmark/results/<timestamp>/`.
 
 </details>
 
+### Global multi-repo servers
+
+Register the repositories that one global server should expose:
+
+```bash
+sverklo register /path/to/project-a
+sverklo register /path/to/project-b
+sverklo list
+```
+
+For Claude Code, `sverklo setup --global` writes a global MCP entry that launches
+`sverklo` with no project path. That is the stdio global mode: one MCP session
+owns one shared repository runtime, and tools select a repository with their
+`repo` argument.
+
+Clients that connect over Streamable HTTP can run the same global owner with:
+
+```bash
+sverklo serve
+# equivalent explicit form:
+sverklo serve --transport streamable-http --listen 127.0.0.1:8713
+```
+
+The endpoint is `http://127.0.0.1:8713/mcp`. Native HTTP is deliberately
+loopback-only: `--listen` accepts `127.0.0.1:<port>`, and browser requests must
+use a canonical `http` or `https` Origin for `localhost`, `127.0.0.1`, or
+`[::1]`. Requests from non-browser MCP clients may omit the Origin header.
+
+All HTTP sessions share the global repository pool but keep independent MCP
+session state. Closing one session does not close another session or the pool.
+On process shutdown, the owner stops admitting work, drains active tool
+handlers, closes repository watchers and queued mutations, then closes the
+indexers.
+
 ### Git worktrees
 
 Yes, sverklo works with `git worktree`. Run `sverklo init` inside **each worktree** — that gives you per-worktree isolation:
