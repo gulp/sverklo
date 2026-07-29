@@ -601,71 +601,72 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
       const contentHash = createHash("sha256").update(content).digest("hex").slice(0, 16);
       const { statSync } = await import("node:fs");
       const stat = statSync(absolutePath);
-
-      const fileId = this.fileStore.upsert(
-        relativePath,
-        language,
-        contentHash,
-        stat.mtimeMs,
-        stat.size
-      );
-
-      this.chunkStore.deleteByFile(fileId);
-
       const result = parseFile(content, language);
-
-      // Rebuild dependency edges for this file
-      this.graphStore.deleteBySourceFile(fileId);
-      const fileImports = new Map<string, ImportRef[]>();
-      fileImports.set(relativePath, result.imports);
-      buildGraph(fileImports, this.fileStore, this.graphStore, this.config.rootPath);
 
       // Two-pass to batch the embedding call. Per-chunk `embed([text])`
       // pays full ONNX session overhead per invocation; on a file with 30+
       // symbols that's 30+ separate runs vs one. The full-index path
       // (index() above) already does this; reindexFile was the laggard.
       // Surfaced by the Performance Benchmarker dogfood pass 2026-05-13.
-      const pending: Array<{ chunkId: number; text: string }> = [];
-      for (const chunk of result.chunks) {
+      const pending = result.chunks.map((chunk) => {
         const description = describeChunk(chunk, relativePath, language);
         const tokenCount = estimateTokens(chunk.content);
-        const chunkId = this.chunkStore.insert(
-          fileId,
-          chunk.type,
-          chunk.name,
-          chunk.signature,
-          chunk.startLine,
-          chunk.endLine,
-          chunk.content,
+        return {
+          chunk,
           description,
-          tokenCount
-        );
-
-        // Extract symbol references for impact analysis
-        const refs = extractReferences(chunk.content, chunk.name);
-        for (const ref of refs) {
-          this.symbolRefStore.insert(
-            chunkId,
-            ref.name,
-            chunk.startLine + ref.line
-          );
-        }
-
-        pending.push({
-          chunkId,
+          tokenCount,
+          refs: extractReferences(chunk.content, chunk.name),
           text: description + "\n" + chunk.content.slice(0, 512),
-        });
-      }
+        };
+      });
 
       // Single batched embed call. The embedding provider handles its own
       // internal batching (BATCH=16 in embedder.ts) — passing the whole
       // file's chunks lets it run in one ONNX session call when N ≤ BATCH.
-      if (pending.length > 0) {
-        const vectors = await this.embed(pending.map((p) => p.text));
+      const vectors = pending.length > 0
+        ? await this.embed(pending.map((p) => p.text))
+        : [];
+
+      // Publish structural rows, graph edges, and embeddings atomically. Until
+      // embedding succeeds, readers keep seeing the previous complete snapshot.
+      transaction(this.db, () => {
+        const fileId = this.fileStore.upsert(
+          relativePath,
+          language,
+          contentHash,
+          stat.mtimeMs,
+          stat.size
+        );
+        this.chunkStore.deleteByFile(fileId);
+
+        this.graphStore.deleteBySourceFile(fileId);
+        const fileImports = new Map<string, ImportRef[]>();
+        fileImports.set(relativePath, result.imports);
+        buildGraph(fileImports, this.fileStore, this.graphStore, this.config.rootPath);
+
         for (let i = 0; i < pending.length; i++) {
-          this.embeddingStore.insert(pending[i].chunkId, vectors[i]);
+          const { chunk, description, tokenCount, refs } = pending[i];
+          const chunkId = this.chunkStore.insert(
+            fileId,
+            chunk.type,
+            chunk.name,
+            chunk.signature,
+            chunk.startLine,
+            chunk.endLine,
+            chunk.content,
+            description,
+            tokenCount
+          );
+          for (const ref of refs) {
+            this.symbolRefStore.insert(
+              chunkId,
+              ref.name,
+              chunk.startLine + ref.line
+            );
+          }
+          this.embeddingStore.insert(chunkId, vectors[i]);
         }
-      }
+      });
     } catch (err) {
       logError(`Failed to reindex ${relativePath}`, err);
     }
