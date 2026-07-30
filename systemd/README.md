@@ -59,7 +59,18 @@ node scripts/probe-global-http.mjs
 The probe connects two clients, checks repository listing and affinity, calls
 `status` and `lookup`, terminates one session, verifies its old ID returns 404,
 and proves the other session survives. Run it once before and once after
-`systemctl --user restart`.
+`systemctl --user restart`. Systemd can report the process active before Node
+binds the socket, so gate the post-restart probe on bounded HTTP readiness:
+
+```bash
+systemctl --user restart sverklo-owner.service
+curl --retry 20 --retry-connrefused --retry-delay 1 \
+  -sS -m 3 -i http://127.0.0.1:8713/mcp
+node scripts/probe-global-http.mjs
+```
+
+The readiness request is successful when it reaches MCP and returns the
+expected HTTP 400 missing-session response; connection refusal is not ready.
 
 ## Project configuration migration
 
