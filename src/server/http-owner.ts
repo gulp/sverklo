@@ -183,13 +183,19 @@ function parseDefaultRepo(
   return repo;
 }
 
-export async function startGlobalHttpOwner(
+export function startGlobalHttpOwner(
+  options: GlobalHttpOwnerOptions = {},
+): Promise<GlobalHttpOwner> {
+  return startGlobalHttpOwnerWithRuntime(createGlobalRuntime(), options);
+}
+
+export async function startGlobalHttpOwnerWithRuntime(
+  runtime: GlobalRuntime,
   options: GlobalHttpOwnerOptions = {},
 ): Promise<GlobalHttpOwner> {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 8713;
   const path = options.path ?? "/mcp";
-  const runtime: GlobalRuntime = createGlobalRuntime();
   const sessions = new HttpSessionRegistry();
   const startingSessions = new Set<ManagedHttpSession>();
   let closing = false;
