@@ -518,37 +518,91 @@ Output lands in `benchmark/results/<timestamp>/`.
 
 ### Global multi-repo servers
 
-Register the repositories that one global server should expose:
+The global runtime serves every repository in
+`~/.sverklo/registry.json`. Register repositories with stable names:
 
 ```bash
-sverklo register /path/to/project-a
-sverklo register /path/to/project-b
+sverklo register /path/to/project-a project-a
+sverklo register /path/to/project-b project-b
 sverklo list
 ```
 
-For Claude Code, `sverklo setup --global` writes a global MCP entry that launches
-`sverklo` with no project path. That is the stdio global mode: one MCP session
-owns one shared repository runtime, and tools select a repository with their
-`repo` argument.
+`sverklo init --global [project-path]` writes the Sverklo instruction block to
+`~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`, registers the project, excludes
+`.sverklo/` in that project's Git repository, and imports supported project
+knowledge when the embedding model is available. It does not write project MCP
+configuration or run `doctor`. `--mine-chats` includes matching Claude Code
+chats. `--dry-run` and `--global` are mutually exclusive.
 
-Clients that connect over Streamable HTTP can run the same global owner with:
+Sverklo exposes the registered repository pool through two transports:
+
+- `sverklo setup --global` writes Claude Code's global stdio MCP entry to
+  `~/.claude/settings.json`. The entry launches `sverklo` without a project
+  path. One stdio session owns one global runtime, and tool calls select a
+  repository with `repo`.
+- `sverklo serve` runs one loopback Streamable HTTP owner. The process owns one
+  global runtime, and each MCP connection owns independent session and
+  transport state.
+
+The HTTP command accepts these options:
 
 ```bash
+# defaults to the explicit form below
 sverklo serve
-# equivalent explicit form:
 sverklo serve --transport streamable-http --listen 127.0.0.1:8713
 ```
 
-The endpoint is `http://127.0.0.1:8713/mcp`. Native HTTP is deliberately
-loopback-only: `--listen` accepts `127.0.0.1:<port>`, and browser requests must
-use a canonical `http` or `https` Origin for `localhost`, `127.0.0.1`, or
-`[::1]`. Requests from non-browser MCP clients may omit the Origin header.
+- `--transport` defaults to `streamable-http` and rejects every other value.
+- `--listen` defaults to `127.0.0.1:8713` and accepts only
+  `127.0.0.1:<port>`. Ports range from `0` through `65535`; port `0` selects an
+  ephemeral port.
+- The MCP path is `/mcp`.
+- `--global` is not a `serve` option.
 
-All HTTP sessions share the global repository pool but keep independent MCP
-session state. Closing one session does not close another session or the pool.
-On process shutdown, the owner stops admitting work, drains active tool
-handlers, closes repository watchers and queued mutations, then closes the
-indexers.
+Use a repository-affined endpoint in project configuration. The selector is
+validated during initialization and becomes the session default:
+
+```json
+{
+  "mcpServers": {
+    "sverklo": {
+      "type": "http",
+      "url": "http://127.0.0.1:8713/mcp?repo=project-a"
+    }
+  }
+}
+```
+
+Codex uses the corresponding TOML shape:
+
+```toml
+[mcp_servers.sverklo]
+url = "http://127.0.0.1:8713/mcp?repo=project-a"
+```
+
+Registry names in URLs use percent encoding. Initialization rejects duplicate,
+empty, and unknown `repo` selectors with HTTP 400. A bare
+`http://127.0.0.1:8713/mcp` session has no default repository; repository-bound
+tools require `repo` when more than one repository is registered. Explicit
+tool and prompt `repo` arguments override the session default, while
+`list_repos` always remains global.
+
+Browser requests may use canonical HTTP or HTTPS origins for `localhost`,
+`127.0.0.1`, or `[::1]`. Non-browser MCP clients may omit `Origin`. Other,
+malformed, or path-bearing origins receive HTTP 403. Initialization request
+bodies are limited to 64 KiB.
+
+All HTTP sessions share the repository pool and keep independent MCP state.
+Session DELETE, transport close, initialization failure, and owner shutdown use
+one idempotent cleanup path. Shutdown stops listener admission, closes sessions,
+waits for listener quiescence, drains active runtime operations, and closes
+watchers, queued repository mutations, and indexers. An active handler that
+never settles keeps the honest drain open; the owner has no handler timeout.
+
+`SVERKLO_PROFILE` applies to the owner process, not individual clients. The
+provided user service uses `nav`. See [the systemd runbook](./systemd/README.md)
+for installation, operation, readiness checks, the real SDK probe, client
+configuration, and troubleshooting.
 
 ### Git worktrees
 

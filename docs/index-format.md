@@ -67,13 +67,13 @@ Embeddings are stored in the `embeddings` table as `BLOB` columns holding raw li
 
 `search` runs three subqueries in parallel and fuses them with **Reciprocal Rank Fusion (RRF)**:
 
-1. **BM25** over `fts_chunks` for lexical match — catches exact identifiers and string literals.
+1. **BM25** over `chunks_fts` for lexical match — catches exact identifiers and string literals.
 2. **Cosine similarity** over `embeddings` for semantic match — catches "authentication middleware" style queries.
 3. **PageRank boost** multiplied against both signals so structurally important files float up.
 
 RRF is used instead of weighted sum because it's scale-invariant — BM25 scores are unbounded, cosine scores live in `[-1, 1]`, and normalizing them across queries is fragile. RRF just cares about rank, not magnitude. The k parameter is 60 (the common default from the Cormack et al. paper).
 
-PageRank is computed over the file-level dependency graph: file A → file B edge exists if A imports a symbol defined in B. We use damping factor 0.85 and iterate to convergence (typically <40 iterations on real repos). Scores are normalized to [0, 1] and stored in `files.file_rank`.
+PageRank is computed over the file-level dependency graph: file A → file B edge exists if A imports a symbol defined in B. We use damping factor 0.85 and iterate to convergence (typically <40 iterations on real repos). Scores are normalized to [0, 1] and stored in `files.pagerank`.
 
 ## Symbol Graph and Impact Analysis
 
@@ -92,7 +92,9 @@ Sverklo's memory is bi-temporal: each memory row carries both a **wall-clock tim
 - **Tier** (`core` / `project` / `archived`) — core memories are auto-injected on every session start, project memories are searchable via `recall`, archived memories are out of the hot path.
 - **Staleness flag** — set at load time when the files mentioned in a memory have changed meaningfully since the memory's SHA. Staleness is advisory, not destructive; stale memories still surface but are flagged.
 
-The memory table is intentionally narrow. We do not store embeddings for memories in the main `embeddings` table; they live in `memory_ix` (FTS5) because memory recall is almost always lexical ("what did we decide about rate limits") rather than semantic.
+Memory vectors live in `memory_embeddings`, separate from code embeddings.
+Lexical recall uses `memories_fts`. Hybrid memory recall combines those stores
+without mixing memory vectors into the code `embeddings` table.
 
 ## Incremental Updates
 
@@ -106,7 +108,7 @@ embedding request, and waits for every vector before publishing. One SQLite
 transaction then replaces the file's chunks and symbol references, rebuilds its
 outgoing graph edges, and inserts the matching embeddings. Readers keep seeing
 the previous complete file snapshot until that transaction commits. If parsing,
-embedding, or publication fails, the watcher reports the error and the old
+embedding, or publication fails, the watcher reports the error and the committed
 snapshot remains available.
 
 The watcher does not expose an acknowledgement fence and does not promise event
@@ -127,10 +129,15 @@ queue per repository. Different repositories do not share a global mutation
 queue.
 
 Global MCP sessions share that pool while retaining independent SDK server and
-transport state. During shutdown, the owner rejects new tool operations, drains
+transport state. During shutdown, the owner rejects later tool operations, drains
 active handlers, closes watchers, waits for queued repository mutations, and
 then closes the indexers. This is an in-process ownership guarantee; sverklo
 does not currently enforce a cross-process writer lockfile.
+
+Repository-bound operations wait for initial indexing and watcher readiness.
+The pool retains initial-index and readiness failures, while the watcher retains
+its first runtime failure. Later waits surface the original cause instead of
+serving an empty or stale index as healthy.
 
 ## On-Disk Layout (real numbers)
 
@@ -172,9 +179,9 @@ read-only.
 ## Further reading
 
 - `src/storage/database.ts` — DDL and data-version migration logic
-- `src/search/hybrid.ts` — RRF fusion and PageRank boost
+- `src/search/hybrid-search.ts` — RRF fusion and PageRank boost
 - `src/indexer/indexer.ts` — the top-level indexer loop
-- `src/memory/store.ts` — the memory layer
+- `src/storage/memory-store.ts` — the memory layer
 - `BENCHMARKS.md` — real numbers on real repos
 
 Have a question we didn't cover? File an issue with `docs:` in the title.
