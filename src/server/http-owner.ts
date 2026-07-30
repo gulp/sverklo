@@ -100,9 +100,54 @@ function isAllowedOrigin(origin: string | undefined): boolean {
   }
 }
 
-interface HttpSession {
+interface ManagedHttpSession {
   readonly session: GlobalSession;
   readonly transport: StreamableHTTPServerTransport;
+  close(): Promise<void>;
+}
+
+class HttpSessionRegistry {
+  readonly #sessions = new Map<string, ManagedHttpSession>();
+
+  get(id: string): ManagedHttpSession | undefined {
+    return this.#sessions.get(id);
+  }
+
+  add(id: string, session: ManagedHttpSession): void {
+    this.#sessions.set(id, session);
+  }
+
+  remove(id: string, session: ManagedHttpSession): void {
+    if (this.#sessions.get(id) === session) {
+      this.#sessions.delete(id);
+    }
+  }
+
+  values(): IterableIterator<ManagedHttpSession> {
+    return this.#sessions.values();
+  }
+
+  clear(): void {
+    this.#sessions.clear();
+  }
+}
+
+function createManagedHttpSession(
+  session: GlobalSession,
+  transport: StreamableHTTPServerTransport,
+  remove: () => void,
+): ManagedHttpSession {
+  let closePromise: Promise<void> | undefined;
+  return {
+    session,
+    transport,
+    close: () => {
+      if (closePromise) return closePromise;
+      remove();
+      closePromise = Promise.resolve().then(() => session.close());
+      return closePromise;
+    },
+  };
 }
 
 export async function startGlobalHttpOwner(
@@ -112,8 +157,8 @@ export async function startGlobalHttpOwner(
   const port = options.port ?? 8713;
   const path = options.path ?? "/mcp";
   const runtime: GlobalRuntime = createGlobalRuntime();
-  const sessions = new Map<string, HttpSession>();
-  const startingSessions = new Set<GlobalSession>();
+  const sessions = new HttpSessionRegistry();
+  const startingSessions = new Set<ManagedHttpSession>();
   let closing = false;
 
   const httpServer = createServer(async (request, response) => {
@@ -176,31 +221,45 @@ export async function startGlobalHttpOwner(
         sendJsonError(response, 503, -32000, "Server is shutting down");
         return;
       }
-      startingSessions.add(session);
       let initializedSessionId: string | undefined;
+      let managedSession: ManagedHttpSession;
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: (id) => {
           initializedSessionId = id;
-          startingSessions.delete(session);
-          sessions.set(id, { session, transport });
+          startingSessions.delete(managedSession);
+          sessions.add(id, managedSession);
+        },
+        onsessionclosed: async (id) => {
+          await sessions.get(id)?.close();
         },
       });
+      managedSession = createManagedHttpSession(
+        session,
+        transport,
+        () => {
+          if (initializedSessionId) {
+            sessions.remove(initializedSessionId, managedSession);
+          }
+          startingSessions.delete(managedSession);
+        },
+      );
+      startingSessions.add(managedSession);
       transport.onclose = () => {
-        if (initializedSessionId) {
-          sessions.delete(initializedSessionId);
-        }
+        void managedSession.close().catch((error) => {
+          logError("Failed to close global HTTP session", error);
+        });
       };
 
       try {
         await session.server.connect(transport);
         await transport.handleRequest(request, response, body);
         if (!initializedSessionId) {
-          await session.close();
+          await managedSession.close();
         }
       } catch (error) {
         try {
-          await session.close();
+          await managedSession.close();
         } catch (closeError) {
           throw new AggregateError(
             [error, closeError],
@@ -209,7 +268,7 @@ export async function startGlobalHttpOwner(
         }
         throw error;
       } finally {
-        startingSessions.delete(session);
+        startingSessions.delete(managedSession);
       }
     } catch (error) {
       if (!response.headersSent) {
@@ -263,7 +322,7 @@ export async function startGlobalHttpOwner(
       closePromise = (async () => {
         const errors: unknown[] = [];
         const sessionObjects = new Set([
-          ...Array.from(sessions.values(), ({ session }) => session),
+          ...sessions.values(),
           ...startingSessions,
         ]);
         const closeResults = await Promise.allSettled([

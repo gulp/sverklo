@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
@@ -6,6 +6,7 @@ const shutdownState = vi.hoisted(() => ({
   runtimeClose: vi.fn<() => Promise<void>>(),
   sessionCloseBehaviors: [] as Array<() => Promise<void>>,
   sessionConnectErrors: [] as Error[],
+  servers: [] as Array<{ close(): Promise<void> }>,
   logError: vi.fn(),
 }));
 
@@ -32,6 +33,7 @@ vi.mock("./mcp-server.js", async () => {
       if (connectError) {
         vi.spyOn(server, "connect").mockRejectedValue(connectError);
       }
+      shutdownState.servers.push(server);
       const behavior = shutdownState.sessionCloseBehaviors.shift()!;
       return {
         server,
@@ -45,6 +47,10 @@ vi.mock("./mcp-server.js", async () => {
       };
     },
   };
+});
+
+afterEach(() => {
+  shutdownState.servers.length = 0;
 });
 
 describe("global HTTP owner shutdown", () => {
@@ -107,13 +113,185 @@ describe("global HTTP owner shutdown", () => {
     }
   });
 
+  it("closes an initialized session exactly once when the client terminates it", async () => {
+    const sessionClose = vi.fn(async () => undefined);
+    shutdownState.runtimeClose.mockResolvedValue();
+    shutdownState.sessionCloseBehaviors.push(sessionClose);
+
+    const { startGlobalHttpOwner } = await import("./http-owner.js");
+    const owner = await startGlobalHttpOwner({ port: 0 });
+    const transport = new StreamableHTTPClientTransport(
+      new URL(`http://127.0.0.1:${owner.port}/mcp`),
+    );
+    const client = new Client({
+      name: "terminating-client",
+      version: "0.1.0",
+    });
+
+    try {
+      await client.connect(transport);
+      await transport.terminateSession();
+      await vi.waitFor(() => {
+        expect(sessionClose).toHaveBeenCalledOnce();
+      });
+      await client.close();
+      await owner.close();
+      expect(sessionClose).toHaveBeenCalledOnce();
+    } finally {
+      await client.close().catch(() => undefined);
+      await owner.close().catch(() => undefined);
+      shutdownState.runtimeClose.mockReset();
+      shutdownState.sessionCloseBehaviors.length = 0;
+    }
+  });
+
+  it("removes and closes only the terminated session while another session survives", async () => {
+    const closeA = vi.fn(async () => undefined);
+    const closeB = vi.fn(async () => undefined);
+    shutdownState.runtimeClose.mockResolvedValue();
+    shutdownState.sessionCloseBehaviors.push(closeA, closeB);
+
+    const { startGlobalHttpOwner } = await import("./http-owner.js");
+    const owner = await startGlobalHttpOwner({ port: 0 });
+    const endpoint = `http://127.0.0.1:${owner.port}/mcp`;
+    const transports = [0, 1].map(
+      () => new StreamableHTTPClientTransport(new URL(endpoint)),
+    );
+    const clients = [0, 1].map(
+      (index) => new Client({
+        name: `isolated-client-${index}`,
+        version: "0.1.0",
+      }),
+    );
+
+    try {
+      await Promise.all(
+        clients.map((client, index) => client.connect(transports[index])),
+      );
+      const sessionAId = transports[0].sessionId!;
+
+      await transports[0].terminateSession();
+      await vi.waitFor(() => {
+        expect(closeA).toHaveBeenCalledOnce();
+      });
+      expect(closeB).not.toHaveBeenCalled();
+
+      const expiredResponse = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+          "mcp-protocol-version": "2025-06-18",
+          "mcp-session-id": sessionAId,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/list",
+          params: {},
+        }),
+      });
+      expect(expiredResponse.status).toBe(404);
+      await expect(clients[1].ping()).resolves.toEqual({});
+
+      await owner.close();
+      expect(closeA).toHaveBeenCalledOnce();
+      expect(closeB).toHaveBeenCalledOnce();
+    } finally {
+      await Promise.all(
+        clients.map((client) => client.close().catch(() => undefined)),
+      );
+      await owner.close().catch(() => undefined);
+      shutdownState.runtimeClose.mockReset();
+      shutdownState.sessionCloseBehaviors.length = 0;
+      shutdownState.servers.length = 0;
+    }
+  });
+
+  it("closes a session once when client termination races owner shutdown", async () => {
+    let releaseSessionClose!: () => void;
+    const sessionCloseReleased = new Promise<void>((resolve) => {
+      releaseSessionClose = resolve;
+    });
+    const sessionClose = vi.fn(async () => {
+      await sessionCloseReleased;
+    });
+    shutdownState.runtimeClose.mockResolvedValue();
+    shutdownState.sessionCloseBehaviors.push(sessionClose);
+
+    const { startGlobalHttpOwner } = await import("./http-owner.js");
+    const owner = await startGlobalHttpOwner({ port: 0 });
+    const transport = new StreamableHTTPClientTransport(
+      new URL(`http://127.0.0.1:${owner.port}/mcp`),
+    );
+    const client = new Client({
+      name: "racing-client",
+      version: "0.1.0",
+    });
+
+    try {
+      await client.connect(transport);
+      const termination = transport.terminateSession().catch((error) => error);
+      const ownerClose = owner.close();
+      await vi.waitFor(() => {
+        expect(sessionClose).toHaveBeenCalledOnce();
+      });
+
+      releaseSessionClose();
+      await Promise.all([termination, ownerClose]);
+      expect(sessionClose).toHaveBeenCalledOnce();
+      expect(shutdownState.runtimeClose).toHaveBeenCalledOnce();
+    } finally {
+      releaseSessionClose();
+      await client.close().catch(() => undefined);
+      await owner.close().catch(() => undefined);
+      shutdownState.runtimeClose.mockReset();
+      shutdownState.sessionCloseBehaviors.length = 0;
+      shutdownState.servers.length = 0;
+    }
+  });
+
+  it("uses transport close as a fallback for owned session cleanup", async () => {
+    const sessionClose = vi.fn(async () => undefined);
+    shutdownState.runtimeClose.mockResolvedValue();
+    shutdownState.sessionCloseBehaviors.push(sessionClose);
+
+    const { startGlobalHttpOwner } = await import("./http-owner.js");
+    const owner = await startGlobalHttpOwner({ port: 0 });
+    const transport = new StreamableHTTPClientTransport(
+      new URL(`http://127.0.0.1:${owner.port}/mcp`),
+    );
+    const client = new Client({
+      name: "disconnecting-client",
+      version: "0.1.0",
+    });
+
+    try {
+      await client.connect(transport);
+      await shutdownState.servers[0].close();
+      await vi.waitFor(() => {
+        expect(sessionClose).toHaveBeenCalledOnce();
+      });
+      await owner.close();
+      expect(sessionClose).toHaveBeenCalledOnce();
+    } finally {
+      await client.close().catch(() => undefined);
+      await owner.close().catch(() => undefined);
+      shutdownState.runtimeClose.mockReset();
+      shutdownState.sessionCloseBehaviors.length = 0;
+      shutdownState.servers.length = 0;
+    }
+  });
+
   it("waits for every session, closes the runtime, and reports all failures", async () => {
     let releaseSlowClose!: () => void;
     const slowCloseReleased = new Promise<void>((resolve) => {
       releaseSlowClose = resolve;
     });
     let slowCloseFinished = false;
-    shutdownState.runtimeClose.mockResolvedValue();
+    shutdownState.runtimeClose.mockRejectedValue(
+      new Error("runtime close failed"),
+    );
     shutdownState.sessionCloseBehaviors.push(
       async () => {
         throw new Error("first session close failed");
@@ -121,6 +299,7 @@ describe("global HTTP owner shutdown", () => {
       async () => {
         await slowCloseReleased;
         slowCloseFinished = true;
+        throw new Error("second session close failed");
       },
     );
 
@@ -157,6 +336,12 @@ describe("global HTTP owner shutdown", () => {
         errors: [
           expect.objectContaining({
             message: "first session close failed",
+          }),
+          expect.objectContaining({
+            message: "second session close failed",
+          }),
+          expect.objectContaining({
+            message: "runtime close failed",
           }),
         ],
       });
