@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const poolState = vi.hoisted(() => ({
+  indexError: undefined as Error | undefined,
   indexerClose: vi.fn(),
   watcherClose: vi.fn(async () => undefined),
   watcherReady: Promise.resolve() as Promise<void>,
@@ -10,7 +11,9 @@ const poolState = vi.hoisted(() => ({
 
 vi.mock("../indexer/indexer.js", () => ({
   Indexer: class {
-    index = vi.fn(async () => undefined);
+    index = vi.fn(async () => {
+      if (poolState.indexError) throw poolState.indexError;
+    });
     close = poolState.indexerClose;
   },
 }));
@@ -50,6 +53,7 @@ vi.mock("./registry.js", () => ({
 describe("IndexerPool repository startup", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    poolState.indexError = undefined;
     poolState.watcherReady = Promise.resolve();
     poolState.watcherFailure = undefined;
     poolState.watcherStartError = undefined;
@@ -78,6 +82,42 @@ describe("IndexerPool repository startup", () => {
       message: 'File watcher failed for repository "fixture"',
       cause: error,
     });
+    await pool.close();
+    expect(poolState.watcherClose).toHaveBeenCalledOnce();
+    expect(poolState.indexerClose).toHaveBeenCalledOnce();
+  });
+
+  it("surfaces readiness rejection even without watcher failure metadata", async () => {
+    const error = new Error("readiness rejected without metadata");
+    poolState.watcherReady = Promise.reject(error);
+    const { IndexerPool } = await import("./indexer-pool.js");
+    const pool = new IndexerPool();
+
+    pool.getIndexer("fixture");
+    await expect(pool.waitForIndex("fixture")).rejects.toMatchObject({
+      message: 'Repository startup failed for "fixture"',
+      cause: error,
+    });
+
+    await pool.close();
+  });
+
+  it("surfaces initial indexing failure to every repository caller", async () => {
+    const error = new Error("initial index failed");
+    poolState.indexError = error;
+    const { IndexerPool } = await import("./indexer-pool.js");
+    const pool = new IndexerPool();
+
+    pool.getIndexer("fixture");
+    await expect(pool.waitForIndex("fixture")).rejects.toMatchObject({
+      message: 'Initial indexing failed for repository "fixture"',
+      cause: error,
+    });
+    await expect(pool.waitForIndex("fixture")).rejects.toMatchObject({
+      message: 'Initial indexing failed for repository "fixture"',
+      cause: error,
+    });
+
     await pool.close();
     expect(poolState.watcherClose).toHaveBeenCalledOnce();
     expect(poolState.indexerClose).toHaveBeenCalledOnce();

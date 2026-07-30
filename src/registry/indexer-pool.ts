@@ -7,6 +7,8 @@ import { log, logError } from "../utils/logger.js";
 interface RepositoryRuntime {
   readonly indexer: Indexer;
   readonly watcher: Watcher;
+  initialIndexFailure?: unknown;
+  startupFailure?: unknown;
   initialization: Promise<void>;
   mutationTail: Promise<void>;
 }
@@ -112,11 +114,13 @@ export class IndexerPool {
     // Start background indexing
     const initialIndex = this.enqueueMutation(repository, () => indexer.index());
     const indexed = initialIndex.catch((err) => {
+      repository.initialIndexFailure = err;
       logError(`[pool] Indexing failed for "${resolved}"`, err);
     });
     repository.initialization = Promise.all([indexed, watcher.ready])
       .then(() => undefined)
       .catch((err) => {
+        repository.startupFailure = err;
         logError(`[pool] Repository startup failed for "${resolved}"`, err);
       });
 
@@ -159,6 +163,18 @@ export class IndexerPool {
         throw new Error(
           `File watcher failed for repository "${resolved}"`,
           { cause: repository.watcher.failure },
+        );
+      }
+      if (repository.initialIndexFailure !== undefined) {
+        throw new Error(
+          `Initial indexing failed for repository "${resolved}"`,
+          { cause: repository.initialIndexFailure },
+        );
+      }
+      if (repository.startupFailure !== undefined) {
+        throw new Error(
+          `Repository startup failed for "${resolved}"`,
+          { cause: repository.startupFailure },
         );
       }
     }

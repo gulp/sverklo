@@ -85,6 +85,14 @@ import { traceStart } from "../utils/trace.js";
 import { logActivity } from "../utils/activity-log.js";
 import { ToolStatsWriter } from "../utils/tool-stats.js";
 import { pinTool, unpinTool, handlePin, handleUnpin } from "./tools/pin.js";
+import { readSverkloPackageVersion } from "../utils/package-version.js";
+
+const SERVER_VERSION = readSverkloPackageVersion(import.meta.url);
+if (SERVER_VERSION === "0.0.0") {
+  logError(
+    "Could not determine the Sverklo package version; reporting 0.0.0",
+  );
+}
 
 // ── v0.28.0 tool rename: deprecation aliases (issue #71) ─────────────
 //
@@ -284,28 +292,10 @@ export async function startMcpServer(rootPath: string): Promise<void> {
     // serving the existing index, matching its best-effort index startup.
   });
 
-  // Read version from package.json so we don't ship a stale string
-  let serverVersion = "0.0.0";
-  try {
-    const { readFileSync } = await import("node:fs");
-    const { join, dirname } = await import("node:path");
-    const { fileURLToPath } = await import("node:url");
-    const here = dirname(fileURLToPath(import.meta.url));
-    for (const rel of ["..", "../..", "../../.."]) {
-      try {
-        const pkg = JSON.parse(readFileSync(join(here, rel, "package.json"), "utf-8"));
-        if (pkg.name === "sverklo" && pkg.version) {
-          serverVersion = pkg.version;
-          break;
-        }
-      } catch {}
-    }
-  } catch {}
-
   const server = new Server(
     {
       name: "sverklo",
-      version: serverVersion,
+      version: SERVER_VERSION,
     },
     {
       capabilities: {
@@ -886,28 +876,10 @@ export async function createGlobalSession(
   const hints = new HintEngine();
   const sessionTrajectory = new TrajectoryBuffer();
 
-  // Read version from package.json
-  let serverVersion = "0.0.0";
-  try {
-    const { readFileSync } = await import("node:fs");
-    const { join, dirname } = await import("node:path");
-    const { fileURLToPath } = await import("node:url");
-    const here = dirname(fileURLToPath(import.meta.url));
-    for (const rel of ["..", "../..", "../../.."]) {
-      try {
-        const pkg = JSON.parse(readFileSync(join(here, rel, "package.json"), "utf-8"));
-        if (pkg.name === "sverklo" && pkg.version) {
-          serverVersion = pkg.version;
-          break;
-        }
-      } catch {}
-    }
-  } catch {}
-
   const server = new Server(
     {
       name: "sverklo",
-      version: serverVersion,
+      version: SERVER_VERSION,
     },
     {
       capabilities: {

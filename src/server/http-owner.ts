@@ -201,22 +201,24 @@ export async function startGlobalHttpOwnerWithRuntime(
   let closing = false;
 
   const httpServer = createServer(async (request, response) => {
-    const requestUrl = new URL(
-      request.url ?? "/",
-      "http://localhost",
-    );
-
-    if (requestUrl.pathname !== path) {
-      response.writeHead(404).end("Not found");
-      return;
-    }
-
-    if (!isAllowedOrigin(request.headers.origin)) {
-      sendJsonError(response, 403, -32000, "Invalid Origin header");
-      return;
-    }
-
     try {
+      let requestUrl: URL;
+      try {
+        requestUrl = new URL(request.url ?? "/", "http://localhost");
+      } catch {
+        throw new HttpRequestError(400, -32602, "Invalid request URL");
+      }
+
+      if (requestUrl.pathname !== path) {
+        response.writeHead(404).end("Not found");
+        return;
+      }
+
+      if (!isAllowedOrigin(request.headers.origin)) {
+        sendJsonError(response, 403, -32000, "Invalid Origin header");
+        return;
+      }
+
       if (closing) {
         sendJsonError(response, 503, -32000, "Server is shutting down");
         return;
@@ -311,15 +313,16 @@ export async function startGlobalHttpOwnerWithRuntime(
         startingSessions.delete(managedSession);
       }
     } catch (error) {
+      if (!(error instanceof HttpRequestError)) {
+        logError("Streamable HTTP request failed", error);
+      }
       if (!response.headersSent) {
         if (error instanceof HttpRequestError) {
           sendJsonError(response, error.status, error.code, error.message);
         } else {
-          logError("Streamable HTTP request failed", error);
           sendJsonError(response, 500, -32603, "Internal server error");
         }
       } else if (!response.writableEnded) {
-        logError("Streamable HTTP request failed", error);
         response.end();
       }
     }
