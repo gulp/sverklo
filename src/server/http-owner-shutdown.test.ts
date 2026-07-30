@@ -208,6 +208,50 @@ describe("global HTTP owner shutdown", () => {
     }
   });
 
+  it("closes an open SSE stream before awaiting listener shutdown", async () => {
+    const sessionClose = vi.fn(async () => undefined);
+    shutdownState.runtimeClose.mockResolvedValue();
+    shutdownState.sessionCloseBehaviors.push(sessionClose);
+
+    const { startGlobalHttpOwner } = await import("./http-owner.js");
+    const owner = await startGlobalHttpOwner({ port: 0 });
+    const endpoint = `http://127.0.0.1:${owner.port}/mcp`;
+    const transport = new StreamableHTTPClientTransport(new URL(endpoint));
+    const client = new Client({
+      name: "open-sse-client",
+      version: "0.1.0",
+    });
+
+    try {
+      await client.connect(transport);
+      const duplicateStream = await fetch(endpoint, {
+        method: "GET",
+        headers: {
+          accept: "text/event-stream",
+          "mcp-protocol-version": "2025-06-18",
+          "mcp-session-id": transport.sessionId!,
+        },
+      });
+      expect(duplicateStream.status).toBe(409);
+      await expect(duplicateStream.json()).resolves.toMatchObject({
+        error: {
+          message: "Conflict: Only one SSE stream is allowed per session",
+        },
+      });
+
+      await owner.close();
+
+      expect(sessionClose).toHaveBeenCalledOnce();
+      expect(shutdownState.runtimeClose).toHaveBeenCalledOnce();
+    } finally {
+      await client.close().catch(() => undefined);
+      await owner.close().catch(() => undefined);
+      shutdownState.runtimeClose.mockReset();
+      shutdownState.sessionCloseBehaviors.length = 0;
+      shutdownState.servers.length = 0;
+    }
+  });
+
   it("closes a session once when client termination races owner shutdown", async () => {
     let releaseSessionClose!: () => void;
     const sessionCloseReleased = new Promise<void>((resolve) => {
@@ -329,6 +373,7 @@ describe("global HTTP owner shutdown", () => {
       });
       expect(slowCloseFinished).toBe(false);
       expect(shutdownState.runtimeClose).not.toHaveBeenCalled();
+      await expect(clients[1].ping()).rejects.toThrow();
 
       releaseSlowClose();
       await expect(firstClose).rejects.toMatchObject({

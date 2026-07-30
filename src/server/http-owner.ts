@@ -359,11 +359,19 @@ export async function startGlobalHttpOwner(
           ...sessions.values(),
           ...startingSessions,
         ]);
-        const closeResults = await Promise.allSettled([
-          closeHttpServer(httpServer),
-          ...Array.from(sessionObjects, (session) => session.close()),
-        ]);
-        for (const result of closeResults) {
+        const listenerClose = closeHttpServer(httpServer).then(
+          () => ({ status: "fulfilled" as const }),
+          (reason: unknown) => ({ status: "rejected" as const, reason }),
+        );
+        const sessionResults = await Promise.allSettled(
+          Array.from(sessionObjects, (session) => session.close()),
+        );
+        httpServer.closeIdleConnections();
+        const listenerResult = await listenerClose;
+        if (listenerResult.status === "rejected") {
+          errors.push(listenerResult.reason);
+        }
+        for (const result of sessionResults) {
           if (result.status === "rejected") errors.push(result.reason);
         }
         sessions.clear();
