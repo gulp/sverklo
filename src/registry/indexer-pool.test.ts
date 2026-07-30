@@ -4,6 +4,7 @@ const poolState = vi.hoisted(() => ({
   indexerClose: vi.fn(),
   watcherClose: vi.fn(async () => undefined),
   watcherReady: Promise.resolve() as Promise<void>,
+  watcherFailure: undefined as unknown,
   watcherStartError: undefined as Error | undefined,
 }));
 
@@ -19,6 +20,9 @@ vi.mock("../indexer/watcher.js", () => ({
     if (poolState.watcherStartError) throw poolState.watcherStartError;
     return {
       ready: poolState.watcherReady,
+      get failure() {
+        return poolState.watcherFailure;
+      },
       close: poolState.watcherClose,
     };
   },
@@ -47,6 +51,7 @@ describe("IndexerPool repository startup", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     poolState.watcherReady = Promise.resolve();
+    poolState.watcherFailure = undefined;
     poolState.watcherStartError = undefined;
   });
 
@@ -64,6 +69,7 @@ describe("IndexerPool repository startup", () => {
   it("surfaces watcher readiness failure to repository callers", async () => {
     const error = new Error("watcher could not become ready");
     poolState.watcherReady = Promise.reject(error);
+    poolState.watcherFailure = error;
     const { IndexerPool } = await import("./indexer-pool.js");
     const pool = new IndexerPool();
 
@@ -75,5 +81,22 @@ describe("IndexerPool repository startup", () => {
     await pool.close();
     expect(poolState.watcherClose).toHaveBeenCalledOnce();
     expect(poolState.indexerClose).toHaveBeenCalledOnce();
+  });
+
+  it("surfaces a watcher failure recorded after readiness", async () => {
+    const { IndexerPool } = await import("./indexer-pool.js");
+    const pool = new IndexerPool();
+
+    pool.getIndexer("fixture");
+    await expect(pool.waitForIndex("fixture")).resolves.toBeUndefined();
+
+    const error = new Error("watcher failed after readiness");
+    poolState.watcherFailure = error;
+    await expect(pool.waitForIndex("fixture")).rejects.toMatchObject({
+      message: 'File watcher failed for repository "fixture"',
+      cause: error,
+    });
+
+    await pool.close();
   });
 });

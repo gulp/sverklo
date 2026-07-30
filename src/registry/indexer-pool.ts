@@ -8,7 +8,6 @@ interface RepositoryRuntime {
   readonly indexer: Indexer;
   readonly watcher: Watcher;
   initialization: Promise<void>;
-  watcherError?: unknown;
   mutationTail: Promise<void>;
 }
 
@@ -118,7 +117,6 @@ export class IndexerPool {
     repository.initialization = Promise.all([indexed, watcher.ready])
       .then(() => undefined)
       .catch((err) => {
-        repository.watcherError = err;
         logError(`[pool] Repository startup failed for "${resolved}"`, err);
       });
 
@@ -157,10 +155,10 @@ export class IndexerPool {
     const repository = this.repositories.get(resolved);
     if (repository) {
       await repository.initialization;
-      if (repository.watcherError) {
+      if (repository.watcher.failure !== undefined) {
         throw new Error(
           `File watcher failed for repository "${resolved}"`,
-          { cause: repository.watcherError },
+          { cause: repository.watcher.failure },
         );
       }
     }

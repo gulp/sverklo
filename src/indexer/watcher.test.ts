@@ -41,6 +41,7 @@ describe("file watcher lifecycle", () => {
     watcherState.emitter!.emit("error", error);
 
     await expect(watcher.ready).rejects.toBe(error);
+    expect(watcher.failure).toBe(error);
     expect(watcherState.logError).toHaveBeenCalledWith(
       "File watcher failed",
       error,
@@ -49,7 +50,7 @@ describe("file watcher lifecycle", () => {
     expect(watcherState.emitter!.close).toHaveBeenCalledOnce();
   });
 
-  it("keeps logging watcher errors after readiness", async () => {
+  it("keeps readiness resolved, retains the first failure, and logs later errors", async () => {
     const { startWatcher } = await import("./watcher.js");
     const indexer = {
       invalidateFreshnessCache: vi.fn(),
@@ -58,12 +59,23 @@ describe("file watcher lifecycle", () => {
 
     watcherState.emitter!.emit("ready");
     await watcher.ready;
-    const error = new Error("watch interrupted");
-    watcherState.emitter!.emit("error", error);
-    expect(watcherState.logError).toHaveBeenCalledWith(
+    const firstError = new Error("watch interrupted");
+    const laterError = new Error("watch still interrupted");
+    watcherState.emitter!.emit("error", firstError);
+    watcherState.emitter!.emit("error", laterError);
+    await expect(watcher.ready).resolves.toBeUndefined();
+    expect(watcher.failure).toBe(firstError);
+    expect(watcherState.logError).toHaveBeenNthCalledWith(
+      1,
       "File watcher failed",
-      error,
+      firstError,
+    );
+    expect(watcherState.logError).toHaveBeenNthCalledWith(
+      2,
+      "File watcher failed",
+      laterError,
     );
     await watcher.close();
+    expect(watcherState.emitter!.close).toHaveBeenCalledOnce();
   });
 });

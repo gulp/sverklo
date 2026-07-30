@@ -9,6 +9,7 @@ import type { Indexer } from "./indexer.js";
 
 export interface Watcher {
   readonly ready: Promise<void>;
+  readonly failure: unknown | undefined;
   close(): Promise<void>;
 }
 
@@ -70,6 +71,7 @@ export function startWatcher(
     awaitWriteFinish: { stabilityThreshold: 300 },
   });
   let readySettled = false;
+  let failure: unknown;
   const ready = new Promise<void>((resolve, reject) => {
     watcher.once("ready", () => {
       if (readySettled) return;
@@ -78,6 +80,7 @@ export function startWatcher(
     });
     watcher.on("error", (error) => {
       logError("File watcher failed", error);
+      failure ??= error;
       if (readySettled) return;
       readySettled = true;
       reject(error);
@@ -165,6 +168,9 @@ export function startWatcher(
 
   return {
     ready,
+    get failure() {
+      return failure;
+    },
     close: async () => {
       for (const timeout of pending.values()) clearTimeout(timeout);
       pending.clear();
