@@ -140,7 +140,7 @@ if (command && command !== "--help" && command !== "-h") {
       trace: "Show recent tool call traces (set SVERKLO_TRACE=1).",
       telemetry: "Manage opt-in telemetry (off by default). Subcommands: status, enable, disable.",
       setup: "Download the embedding model (~90MB). With --global: write global MCP config for Claude Code.",
-      serve: "Run the global owner over native Streamable HTTP. Usage: sverklo serve --transport streamable-http --listen 127.0.0.1:8713 --global.",
+      serve: "Run the global owner over native Streamable HTTP. Usage: sverklo serve --transport streamable-http --listen 127.0.0.1:8713.",
       install: "Alias for `sverklo setup`.",
       prune: "", // prune already prints its own --help inside the block
     };
@@ -3133,18 +3133,37 @@ Environment:
 
 if (command === "serve") {
   const flags = args.slice(1);
-  const transportIndex = flags.indexOf("--transport");
-  const transport =
-    transportIndex >= 0 ? flags[transportIndex + 1] : "streamable-http";
+  let transport = "streamable-http";
+  let listen = "127.0.0.1:8713";
+  for (let index = 0; index < flags.length; index++) {
+    const flag = flags[index];
+    if (flag === "--transport") {
+      const value = flags[index + 1];
+      if (value === undefined || value.startsWith("--")) {
+        console.error("✗ --transport requires a value");
+        process.exit(2);
+      }
+      transport = value;
+      index++;
+    } else if (flag === "--listen") {
+      const value = flags[index + 1];
+      if (value === undefined || value.startsWith("--")) {
+        console.error("✗ --listen requires a value");
+        process.exit(2);
+      }
+      listen = value;
+      index++;
+    } else {
+      console.error(`✗ Unknown option for sverklo serve: ${flag}`);
+      process.exit(2);
+    }
+  }
   if (transport !== "streamable-http") {
     console.error("✗ serve currently supports only --transport streamable-http");
     process.exit(2);
   }
 
-  const listenIndex = flags.indexOf("--listen");
-  const listen =
-    listenIndex >= 0 ? flags[listenIndex + 1] : "127.0.0.1:8713";
-  const match = /^127\.0\.0\.1:(\d+)$/.exec(listen ?? "");
+  const match = /^127\.0\.0\.1:(\d+)$/.exec(listen);
   if (!match) {
     console.error(
       "✗ --listen must be loopback-only in this tracer bullet: 127.0.0.1:<port>",
