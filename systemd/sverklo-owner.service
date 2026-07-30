@@ -1,0 +1,24 @@
+[Unit]
+Description=Native Sverklo global owner over Streamable HTTP MCP
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/gulp/src/sverklo
+Environment=SVERKLO_PROFILE=nav
+ExecStart=/usr/bin/mise exec -- node /home/gulp/src/sverklo/dist/bin/sverklo.js serve --transport streamable-http --listen 127.0.0.1:8713
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+KillMode=mixed
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/gulp/.sverklo
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=default.target
