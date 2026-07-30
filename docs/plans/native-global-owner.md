@@ -4,7 +4,7 @@
 
 The native global owner is implemented for global stdio and loopback
 Streamable HTTP. This document describes the current ownership and concurrency
-model, then records the remaining tracer-bullet verification separately.
+model and the verification that protects it.
 
 ## Goals
 
@@ -57,9 +57,12 @@ same repository-local promise tail. Mutations to one repository therefore run
 in order without imposing a global queue across unrelated repositories.
 
 The watcher is an advisory trigger, not a transaction boundary. Its ready
-promise establishes watcher startup, and watcher failures make subsequent
-`waitForIndex()` calls fail. The design does not promise that every filesystem
-event is observed with a particular name, count, or latency.
+promise establishes watcher startup. The first watcher failure is retained:
+a failure before readiness rejects startup, while a failure after readiness
+makes subsequent `waitForIndex()` calls fail with that original cause. Later
+errors are logged but do not replace the first failure. The design does not
+promise that every filesystem event is observed with a particular name, count,
+or latency.
 
 For a single-file reindex, parsing and embedding finish before publication.
 Structural rows, graph edges, chunks, references, and embeddings are then
@@ -89,12 +92,15 @@ transport and session. Requests for existing sessions route by
 
 Shutdown is idempotent at the owner, session, runtime, pool, and watcher layers.
 
-The HTTP owner stops accepting work, closes the HTTP listener, closes all
-sessions, and then closes the shared runtime. Runtime close rejects new global
-tool operations, waits for the snapshot of active operations with
-`Promise.allSettled`, and only then closes the pool. Pool close stops all
-watchers, waits for repository mutation tails, closes indexers, and reports
-collected failures as an aggregate error.
+The HTTP owner first initiates listener close to stop admission, then closes all
+starting and active sessions in parallel. It does not await listener quiescence
+before closing sessions because an open SSE connection may require its session
+close to settle. After session-close attempts settle, it awaits the listener
+close and closes idle HTTP connections, then closes the shared runtime last.
+Runtime close rejects new global tool operations, waits for the snapshot of
+active operations with `Promise.allSettled`, and only then closes the pool. Pool
+close stops all watchers, waits for repository mutation tails, closes indexers,
+and reports collected failures as an aggregate error.
 
 This is an honest drain: an active handler that never settles can keep shutdown
 open indefinitely. There is no forced-interruption policy in the current
@@ -112,20 +118,33 @@ Focused regressions cover:
 - draining successful and failed global tool operations before pool close;
 - repository-local mutation serialization and watcher ownership;
 - atomic file publication and preservation of the old snapshot on embedding
-  failure; and
+  failure;
+- two real HTTP sessions seeing the old complete snapshot during a blocked
+  publication and the new complete snapshot after release; and
 - eventual watcher-driven visibility through the HTTP transport.
 
 The implementation is also covered by the repository typecheck, lint, full test,
 and production build commands.
 
-## Remaining tracer bullet
+## Verification commands
 
-One deterministic concurrency proof remains useful: hold a repository mutation
-at the application-owned publication seam, issue reads through two HTTP
-sessions, verify that both see the old complete snapshot, release publication,
-and verify that both then see the new snapshot.
+```bash
+npx vitest run \
+  src/server/http-owner.test.ts \
+  src/server/http-owner-shutdown.test.ts \
+  src/server/http-owner-runtime.test.ts \
+  src/server/http-owner-publication.test.ts \
+  src/server/probe-global-http-script.test.ts \
+  src/indexer/watcher.test.ts \
+  src/registry/indexer-pool.test.ts
+npm run build
+npm run lint -- --max-warnings=0
+npm test
+```
 
-This test should not wait for, count, or otherwise infer chokidar events. Watcher
-eventuality remains a separate integration concern. Index generations and
-watcher reconciliation are not current capabilities and are not prerequisites
-for this proof.
+The real-client foreground and restart probe is
+`node scripts/probe-global-http.mjs` with the documented `SVERKLO_PROBE_*`
+inputs. Configuration cutover validation is
+`node /home/gulp/src/sverklo-workspace/scripts/migrate-sverklo-http-configs.mjs --check`.
+Watcher eventuality remains a separate integration concern; index generations
+and watcher reconciliation are still non-goals.

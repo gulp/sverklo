@@ -63,16 +63,16 @@ The branch already implements:
 - loopback-only binding and Origin validation; and
 - focused plus full-suite verification.
 
-The branch review found four remaining gaps:
+The branch review found four gaps, all now resolved in committed source:
 
-1. `transport.onclose` removes the map entry but does not close the associated
-   `GlobalSession`.
-2. watcher errors after `ready` are logged but do not make later
-   `waitForIndex()` calls fail;
-3. listener close and session close are started in one `Promise.allSettled`,
-   so the intended shutdown phase ordering is implicit; and
-4. no deterministic test drives an in-flight mutation through the shared
-   runtime while two HTTP sessions read.
+1. managed session ownership makes transport close, DELETE, initialization
+   failure, and owner shutdown converge on one idempotent close path;
+2. the watcher retains its first failure and later `waitForIndex()` calls
+   surface a post-readiness failure;
+3. shutdown initiates listener close first, closes sessions before awaiting
+   listener quiescence, and closes the runtime last; and
+4. a deterministic two-session test blocks application-owned publication and
+   proves both sessions observe complete old and new snapshots.
 
 The host is also not cut over:
 
@@ -444,8 +444,8 @@ explicit and lets tests drive the shared pool without filesystem-event timing.
 
 ### Test steps
 
-Add a deterministic test in `src/server/http-owner.test.ts` or a focused
-`src/server/http-owner-concurrency.test.ts`:
+The deterministic test lives in
+`src/server/http-owner-publication.test.ts`:
 
 1. create a temporary registered repository with `oldSymbol`;
 2. create a factory runtime with `createGlobalRuntime()`;
@@ -853,10 +853,10 @@ implement TOML mutation with regular expressions.
    - migration/rollback instructions.
 3. Update `docs/plans/native-global-owner.md` from aspirational wording to the
    final verified lifecycle contract.
-4. Remove the "remaining tracer bullet" section only after section 7 lands.
-5. Correct the watcher-health statement only after section 5 lands.
-6. Document that listener close is initiated before sessions but may quiesce
-   after sessions, avoiding the false implication that it is awaited first.
+4. The resolved tracer section is removed because section 7 is green.
+5. Watcher health states the proven first-failure, pre/post-ready contract.
+6. Listener documentation states that close is initiated before sessions but
+   may quiesce after sessions.
 7. Document the E2E probe command rather than freezing transient test counts.
 
 ### Acceptance criteria
@@ -914,15 +914,14 @@ migration into one commit.
 
 ```bash
 npx vitest run \
+  src/server/http-owner.test.ts \
   src/server/http-owner-shutdown.test.ts \
-  src/server/http-owner-concurrency.test.ts \
-  src/server/global-runtime-drain.test.ts \
+  src/server/http-owner-runtime.test.ts \
+  src/server/http-owner-publication.test.ts \
+  src/server/probe-global-http-script.test.ts \
   src/indexer/watcher.test.ts \
-  src/registry/indexer-pool.test.ts \
-  src/indexer/indexer-concurrency.test.ts
+  src/registry/indexer-pool.test.ts
 ```
-
-If the concurrency test remains in `http-owner.test.ts`, substitute that path.
 
 ### Full source gate
 
