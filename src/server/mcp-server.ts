@@ -804,7 +804,8 @@ const repoProperty = {
   type: "string" as const,
   description:
     "Repository name (from the list_repos tool). " +
-    "Optional if only one repo is indexed.",
+    "Optional when this session has a default repository or only one " +
+    "repository is indexed.",
 };
 
 /**
@@ -832,6 +833,10 @@ export interface GlobalRuntime {
 export interface GlobalSession {
   readonly server: Server;
   close(): Promise<void>;
+}
+
+export interface GlobalSessionOptions {
+  readonly defaultRepo?: string;
 }
 
 const runtimeOperations = new WeakMap<
@@ -871,8 +876,10 @@ export function createGlobalRuntime(): GlobalRuntime {
 
 export async function createGlobalSession(
   runtime: GlobalRuntime,
+  options: GlobalSessionOptions = {},
 ): Promise<GlobalSession> {
   const { pool } = runtime;
+  const { defaultRepo } = options;
   const runOperation =
     runtimeOperations.get(runtime) ??
     (<T>(work: () => Promise<T>): Promise<T> => work());
@@ -910,9 +917,12 @@ export async function createGlobalSession(
       },
       instructions:
         "Sverklo (global mode): code intelligence serving multiple repos. " +
-        "Use the list_repos tool to see available repositories, then pass the " +
-        "repo name to any tool. If only one repo is registered, the repo " +
-        "parameter is optional.",
+        (defaultRepo
+          ? `This session defaults to repository "${defaultRepo}". ` +
+            "An explicit repo argument overrides the session default. "
+          : "Use the list_repos tool to see available repositories, then pass the " +
+            "repo name to any tool. If only one repo is registered, the repo " +
+            "parameter is optional."),
     }
   );
 
@@ -930,7 +940,13 @@ export async function createGlobalSession(
     name: p.name,
     description: p.description,
     arguments: [
-      { name: "repo", description: "Repository name (from the list_repos tool). Optional if only one repo is indexed.", required: false },
+      {
+        name: "repo",
+        description:
+          "Repository name (from the list_repos tool). Optional when this " +
+          "session has a default repository or only one repo is indexed.",
+        required: false,
+      },
       ...p.arguments,
     ],
   }));
@@ -946,10 +962,11 @@ export async function createGlobalSession(
     }
     const args = (request.params.arguments || {}) as Record<string, string | undefined>;
     const repoArg = args.repo;
+    const effectiveRepo = repoArg ?? defaultRepo;
     let text = prompt.build(args);
     // In global mode, prepend a repo instruction so the agent passes repo to every tool call
-    if (repoArg) {
-      text = `**Important:** For every sverklo tool call in this workflow, include \`repo:"${repoArg}"\` as a parameter.\n\n${text}`;
+    if (effectiveRepo) {
+      text = `**Important:** For every sverklo tool call in this workflow, include \`repo:"${effectiveRepo}"\` as a parameter.\n\n${text}`;
     } else {
       const repos = pool.listRepos();
       if (repos.length > 1) {
@@ -1038,7 +1055,11 @@ export async function createGlobalSession(
         return { content: [{ type: "text", text: result }] };
       }
 
-      const repoName = (args as Record<string, unknown> | undefined)?.repo as string | undefined;
+      const explicitRepo =
+        (args as Record<string, unknown> | undefined)?.repo as
+          | string
+          | undefined;
+      const repoName = explicitRepo ?? defaultRepo;
 
       const __telemetryStart = Date.now();
       let __telemetryOutcome: "ok" | "error" | "timeout" = "ok";

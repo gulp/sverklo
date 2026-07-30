@@ -150,6 +150,39 @@ function createManagedHttpSession(
   };
 }
 
+function parseDefaultRepo(
+  requestUrl: URL,
+  runtime: GlobalRuntime,
+): string | undefined {
+  const repoValues = requestUrl.searchParams.getAll("repo");
+  if (repoValues.length === 0) return undefined;
+  if (repoValues.length > 1) {
+    throw new HttpRequestError(
+      400,
+      -32602,
+      'Initialization URL must contain at most one "repo" parameter',
+    );
+  }
+  const repo = repoValues[0];
+  if (repo.trim().length === 0) {
+    throw new HttpRequestError(
+      400,
+      -32602,
+      'Initialization URL "repo" parameter must not be empty',
+    );
+  }
+  const registeredRepos = runtime.pool.listRepos();
+  if (!registeredRepos.includes(repo)) {
+    throw new HttpRequestError(
+      400,
+      -32602,
+      `Unknown repository "${repo}". Registered repositories: ` +
+        (registeredRepos.join(", ") || "(none)"),
+    );
+  }
+  return repo;
+}
+
 export async function startGlobalHttpOwner(
   options: GlobalHttpOwnerOptions = {},
 ): Promise<GlobalHttpOwner> {
@@ -215,7 +248,8 @@ export async function startGlobalHttpOwner(
         return;
       }
 
-      const session = await createGlobalSession(runtime);
+      const defaultRepo = parseDefaultRepo(requestUrl, runtime);
+      const session = await createGlobalSession(runtime, { defaultRepo });
       if (closing) {
         await session.close();
         sendJsonError(response, 503, -32000, "Server is shutting down");

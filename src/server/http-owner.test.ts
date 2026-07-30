@@ -16,15 +16,23 @@ vi.mock("node:os", async (importOriginal) => {
 });
 
 describe("native global Streamable HTTP owner", () => {
-  it("keeps two sessions isolated over one shared index owner", async () => {
+  it("validates and isolates repository-affined sessions over one owner", async () => {
     const home = mkdtempSync(join(tmpdir(), "sverklo-http-owner-home-"));
     testState.home = home;
     const repo = mkdtempSync(join(tmpdir(), "sverklo-http-owner-repo-"));
+    const otherRepo = mkdtempSync(
+      join(tmpdir(), "sverklo-http-owner-other-repo-"),
+    );
     mkdirSync(join(repo, "src"));
+    mkdirSync(join(otherRepo, "src"));
     const sourcePath = join(repo, "src", "math.ts");
     writeFileSync(
       sourcePath,
       "export function tracerAdd(a: number, b: number) { return a + b; }\n",
+    );
+    writeFileSync(
+      join(otherRepo, "src", "other.ts"),
+      "export function otherSymbol() { return 'other'; }\n",
     );
     mkdirSync(join(home, ".sverklo"), { recursive: true });
     writeFileSync(
@@ -34,6 +42,11 @@ describe("native global Streamable HTTP owner", () => {
           fixture: {
             name: "fixture",
             path: repo,
+            lastIndexed: new Date(0).toISOString(),
+          },
+          other: {
+            name: "other",
+            path: otherRepo,
             lastIndexed: new Date(0).toISOString(),
           },
         },
@@ -85,9 +98,12 @@ describe("native global Streamable HTTP owner", () => {
     const { startGlobalHttpOwner } = await import("./http-owner.js");
     const owner = await startGlobalHttpOwner({ port: 0 });
     const transportA = new StreamableHTTPClientTransport(
-      new URL(`http://127.0.0.1:${owner.port}/mcp`),
+      new URL(`http://127.0.0.1:${owner.port}/mcp?repo=fixture`),
     );
     const transportB = new StreamableHTTPClientTransport(
+      new URL(`http://127.0.0.1:${owner.port}/mcp?repo=other`),
+    );
+    const bareTransport = new StreamableHTTPClientTransport(
       new URL(`http://127.0.0.1:${owner.port}/mcp`),
     );
     const clientA = new Client({
@@ -96,6 +112,10 @@ describe("native global Streamable HTTP owner", () => {
     });
     const clientB = new Client({
       name: "native-owner-tracer-b",
+      version: "0.1.0",
+    });
+    const bareClient = new Client({
+      name: "native-owner-tracer-bare",
       version: "0.1.0",
     });
     let sessionATerminated = false;
@@ -115,6 +135,45 @@ describe("native global Streamable HTTP owner", () => {
         error: { code: -32700 },
       });
 
+      const initializeBody = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "invalid-affinity", version: "0.1.0" },
+        },
+      });
+      for (const [query, expectedMessage] of [
+        ["?repo=", 'must not be empty'],
+        [
+          "?repo=fixture&repo=other",
+          'must contain at most one "repo" parameter',
+        ],
+        ["?repo=missing", 'Unknown repository "missing"'],
+      ] as const) {
+        const response = await fetch(
+          `http://127.0.0.1:${owner.port}/mcp${query}`,
+          {
+            method: "POST",
+            headers: {
+              accept: "application/json, text/event-stream",
+              "content-type": "application/json",
+            },
+            body: initializeBody,
+          },
+        );
+        expect(response.status, query).toBe(400);
+        expect(response.headers.get("mcp-session-id"), query).toBeNull();
+        await expect(response.json()).resolves.toMatchObject({
+          error: {
+            code: -32602,
+            message: expect.stringContaining(expectedMessage),
+          },
+        });
+      }
+
       const oversized = await fetch(
         `http://127.0.0.1:${owner.port}/mcp`,
         {
@@ -127,6 +186,7 @@ describe("native global Streamable HTTP owner", () => {
 
       await clientA.connect(transportA);
       await clientB.connect(transportB);
+      await bareClient.connect(bareTransport);
       expect(transportA.sessionId).toBeTruthy();
       expect(transportB.sessionId).toBeTruthy();
       expect(transportA.sessionId).not.toBe(transportB.sessionId);
@@ -138,18 +198,42 @@ describe("native global Streamable HTTP owner", () => {
       const [resultA, resultB] = await Promise.all([
         clientA.callTool({
           name: "lookup",
-          arguments: { repo: "fixture", symbol: "tracerAdd" },
+          arguments: { symbol: "tracerAdd" },
         }),
         clientB.callTool({
           name: "lookup",
-          arguments: { repo: "fixture", symbol: "tracerAdd" },
+          arguments: { symbol: "otherSymbol" },
         }),
       ]);
       expect(resultA.isError).not.toBe(true);
       expect(resultB.isError).not.toBe(true);
       expect(JSON.stringify(resultA.content)).toContain("tracerAdd");
-      expect(JSON.stringify(resultB.content)).toContain("tracerAdd");
-      expect(indexSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(resultB.content)).toContain("otherSymbol");
+      expect(indexSpy).toHaveBeenCalledTimes(2);
+
+      const overrideResult = await clientB.callTool({
+        name: "lookup",
+        arguments: { repo: "fixture", symbol: "tracerAdd" },
+      });
+      expect(overrideResult.isError).not.toBe(true);
+      expect(JSON.stringify(overrideResult.content)).toContain("tracerAdd");
+
+      const listedRepos = await clientA.callTool({
+        name: "list_repos",
+        arguments: {},
+      });
+      expect(listedRepos.isError).not.toBe(true);
+      expect(JSON.stringify(listedRepos.content)).toContain("fixture");
+      expect(JSON.stringify(listedRepos.content)).toContain("other");
+
+      const ambiguousBareResult = await bareClient.callTool({
+        name: "lookup",
+        arguments: { symbol: "tracerAdd" },
+      });
+      expect(ambiguousBareResult.isError).toBe(true);
+      expect(JSON.stringify(ambiguousBareResult.content)).toContain(
+        "Multiple repositories registered",
+      );
 
       maxActiveIndexes = 0;
       const [clearA, clearB] = await Promise.all([
@@ -165,7 +249,7 @@ describe("native global Streamable HTTP owner", () => {
       expect(clearA.isError).not.toBe(true);
       expect(clearB.isError).not.toBe(true);
       expect(maxActiveIndexes).toBe(1);
-      expect(indexSpy).toHaveBeenCalledTimes(3);
+      expect(indexSpy).toHaveBeenCalledTimes(4);
 
       let repeatedA = resultA;
       for (let i = 0; i < 3; i++) {
@@ -214,7 +298,7 @@ describe("native global Streamable HTTP owner", () => {
       expect(JSON.stringify(survivingResult.content)).not.toContain(
         "You've called `lookup` 4 times",
       );
-      expect(indexSpy).toHaveBeenCalledTimes(3);
+      expect(indexSpy).toHaveBeenCalledTimes(4);
 
       writeFileSync(
         sourcePath,
@@ -253,6 +337,8 @@ describe("native global Streamable HTTP owner", () => {
       }
       await transportB.terminateSession().catch(() => undefined);
       await clientB.close().catch(() => undefined);
+      await bareTransport.terminateSession().catch(() => undefined);
+      await bareClient.close().catch(() => undefined);
       if (!ownerClosed) await owner.close().catch(() => undefined);
       indexSpy.mockRestore();
       reindexSpy.mockRestore();
@@ -275,6 +361,7 @@ describe("native global Streamable HTTP owner", () => {
       }
       rmSync(home, { recursive: true, force: true });
       rmSync(repo, { recursive: true, force: true });
+      rmSync(otherRepo, { recursive: true, force: true });
     }
   }, 30_000);
 });
