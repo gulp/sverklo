@@ -142,6 +142,20 @@ export async function handleFindReferences(
     }
   }
 
+  // File-owned references come from source ranges that have no retrieval
+  // chunk, so they cannot be discovered through FTS. The graph store already
+  // has exact provenance and is the authoritative source for this path.
+  const graphRefs = exact
+    ? indexer.symbolRefStore.getImpact(symbol, FTS_CANDIDATE_LIMIT)
+    : indexer.symbolRefStore.getImpactContaining(symbol, FTS_CANDIDATE_LIMIT);
+  for (const ref of graphRefs) {
+    if (ref.chunk_id !== null || ref.ref_line === null) continue;
+    const refs = byFile.get(ref.file_path) || [];
+    if (refs.some((entry) => entry.line === ref.ref_line && entry.context === ref.chunk_type)) continue;
+    refs.push({ line: ref.ref_line, context: symbol, type: ref.chunk_type });
+    byFile.set(ref.file_path, refs);
+  }
+
   // Format output
   const parts: string[] = [];
   let remaining = tokenBudget;

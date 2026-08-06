@@ -211,6 +211,7 @@ function expandViaTypedEdges(indexer: IndexFiles & IndexCode & IndexGraph, seedI
     if (seed.name) {
       const callers = indexer.symbolRefStore.getImpact(seed.name, 5);
       for (const r of callers) {
+        if (r.chunk_id === null) continue;
         if (seen.has(r.chunk_id)) continue;
         seen.add(r.chunk_id);
         out.push({ id: r.chunk_id, weight: EDGE_WEIGHTS.calls });
@@ -640,6 +641,7 @@ function runRefs(indexer: IndexFiles & IndexCode & IndexGraph, tokens: string[],
   for (const t of tokens) {
     const impacts = indexer.symbolRefStore.getImpact(t, perToken);
     for (const r of impacts) {
+      if (r.chunk_id === null) continue;
       if (seen.has(r.chunk_id)) continue;
       seen.add(r.chunk_id);
       ids.push(r.chunk_id);

@@ -71,7 +71,9 @@ export type Statement = StatementSync;
 //       `UPDATE files SET last_modified = 0` so toIndex sees every
 //       file as stale and the graph actually rebuilds. v9 is treated
 //       as a no-op stepping stone.
-export const CURRENT_DATA_VERSION = 10;
+//   11 — Graph references are owned by files; chunk ownership is optional so
+//       references outside parser chunks remain queryable.
+export const CURRENT_DATA_VERSION = 11;
 
 const SCHEMA = `
 -- Indexed files
@@ -120,10 +122,11 @@ CREATE TABLE IF NOT EXISTS dependencies (
 -- chunk is done lazily via name matching since we don't have a type-resolver.
 CREATE TABLE IF NOT EXISTS symbol_refs (
   id INTEGER PRIMARY KEY,
-  source_chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+  source_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  source_chunk_id INTEGER REFERENCES chunks(id) ON DELETE CASCADE,
   target_name TEXT NOT NULL,
   line INTEGER,
-  UNIQUE(source_chunk_id, target_name, line)
+  UNIQUE(source_file_id, source_chunk_id, target_name, line)
 );
 
 -- Full-text search
@@ -217,6 +220,7 @@ CREATE INDEX IF NOT EXISTS idx_chunks_type ON chunks(type);
 CREATE INDEX IF NOT EXISTS idx_deps_source ON dependencies(source_file_id);
 CREATE INDEX IF NOT EXISTS idx_deps_target ON dependencies(target_file_id);
 CREATE INDEX IF NOT EXISTS idx_symrefs_source ON symbol_refs(source_chunk_id);
+CREATE INDEX IF NOT EXISTS idx_symrefs_file ON symbol_refs(source_file_id);
 CREATE INDEX IF NOT EXISTS idx_symrefs_target ON symbol_refs(target_name);
 CREATE INDEX IF NOT EXISTS idx_memories_category ON memories(category);
 CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at);
@@ -354,6 +358,44 @@ const MIGRATIONS = [
   "CREATE INDEX IF NOT EXISTS idx_docmentions_edge_kind ON doc_mentions(edge_kind)",
 ];
 
+function hasColumn(db: Database, table: string, column: string): boolean {
+  return (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[])
+    .some((entry) => entry.name === column);
+}
+
+/** Upgrade the pre-v11 chunk-only symbol_refs table without losing rows. */
+function migrateSymbolRefsSchema(db: Database): void {
+  if (hasColumn(db, "symbol_refs", "source_file_id")) return;
+  db.exec("BEGIN");
+  try {
+    db.exec("DROP INDEX IF EXISTS idx_symrefs_source");
+    db.exec("DROP INDEX IF EXISTS idx_symrefs_target");
+    db.exec("ALTER TABLE symbol_refs RENAME TO symbol_refs_legacy");
+    db.exec(`CREATE TABLE symbol_refs (
+      id INTEGER PRIMARY KEY,
+      source_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+      source_chunk_id INTEGER REFERENCES chunks(id) ON DELETE CASCADE,
+      target_name TEXT NOT NULL,
+      line INTEGER,
+      UNIQUE(source_file_id, source_chunk_id, target_name, line)
+    )`);
+    db.exec(`INSERT INTO symbol_refs (id, source_file_id, source_chunk_id, target_name, line)
+      SELECT legacy.id, chunks.file_id, legacy.source_chunk_id, legacy.target_name, legacy.line
+      FROM symbol_refs_legacy AS legacy JOIN chunks ON chunks.id = legacy.source_chunk_id`);
+    const legacy = (db.prepare("SELECT COUNT(*) AS c FROM symbol_refs_legacy").get() as { c: number }).c;
+    const migrated = (db.prepare("SELECT COUNT(*) AS c FROM symbol_refs").get() as { c: number }).c;
+    if (legacy !== migrated) throw new Error(`symbol_refs migration would lose rows (${legacy} legacy, ${migrated} migrated)`);
+    db.exec("DROP TABLE symbol_refs_legacy");
+    db.exec("CREATE INDEX idx_symrefs_source ON symbol_refs(source_chunk_id)");
+    db.exec("CREATE INDEX idx_symrefs_file ON symbol_refs(source_file_id)");
+    db.exec("CREATE INDEX idx_symrefs_target ON symbol_refs(target_name)");
+    db.exec("COMMIT");
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* preserve original error */ }
+    throw error;
+  }
+}
+
 export function createDatabase(dbPath: string): Database {
   const db = new DatabaseSync(dbPath);
 
@@ -375,6 +417,8 @@ export function createDatabase(dbPath: string): Database {
       // Column already exists — expected on already-migrated dbs
     }
   }
+
+  migrateSymbolRefsSchema(db);
 
   return db;
 }

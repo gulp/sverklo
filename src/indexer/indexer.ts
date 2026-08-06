@@ -26,6 +26,7 @@ import { MemoryJournal } from "../memory/journal.js";
 import { getGitState } from "../memory/git-state.js";
 import { discoverFiles } from "./file-discovery.js";
 import { parseFile } from "./parser.js";
+import { collectReferencesForFile } from "./reference-indexing.js";
 import { describeChunk } from "./describer.js";
 import { embed as legacyEmbed, initEmbedder } from "./embedder.js";
 import {
@@ -149,8 +150,8 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
 
       // Pull chunks one at a time to keep memory bounded on huge repos.
       const rows = this.db
-        .prepare("SELECT id, name, start_line, content FROM chunks")
-        .all() as { id: number; name: string | null; start_line: number; content: string }[];
+        .prepare("SELECT id, file_id, name, start_line, content FROM chunks")
+        .all() as { id: number; file_id: number; name: string | null; start_line: number; content: string }[];
 
       let totalRefs = 0;
       transaction(this.db, () => {
@@ -158,6 +159,7 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
           const refs = extractReferences(row.content, row.name);
           for (const ref of refs) {
             this.symbolRefStore.insert(
+              row.file_id,
               row.id,
               ref.name,
               row.start_line + ref.line
@@ -454,12 +456,14 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
             );
 
             // Clear old chunks for this file
+            this.symbolRefStore.deleteByFile(fileId);
             this.chunkStore.deleteByFile(fileId);
 
             // Parse
             const result = parseFile(content, file.language);
             fileImports.set(file.relativePath, result.imports);
 
+            const indexedChunks: { chunkId: number; chunk: typeof result.chunks[number] }[] = [];
             // Store chunks
             for (const chunk of result.chunks) {
               const description = describeChunk(
@@ -480,21 +484,15 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
                 description,
                 tokenCount
               );
-
-              // Extract symbol references (calls + constructors) for impact analysis
-              const refs = extractReferences(chunk.content, chunk.name);
-              for (const ref of refs) {
-                this.symbolRefStore.insert(
-                  chunkId,
-                  ref.name,
-                  chunk.startLine + ref.line
-                );
-              }
+              indexedChunks.push({ chunkId, chunk });
 
               // Queue for embedding
               const embText =
                 description + "\n" + chunk.content.slice(0, 512);
               embeddingBatch.push({ chunkId, text: embText });
+            }
+            for (const ref of collectReferencesForFile(content, indexedChunks)) {
+              this.symbolRefStore.insert(fileId, ref.sourceChunkId, ref.targetName, ref.line);
             }
 
             this.progress.done++;
@@ -611,6 +609,7 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
       );
 
       this.chunkStore.deleteByFile(fileId);
+      this.symbolRefStore.deleteByFile(fileId);
 
       const result = parseFile(content, language);
 
@@ -641,20 +640,17 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
           tokenCount
         );
 
-        // Extract symbol references for impact analysis
-        const refs = extractReferences(chunk.content, chunk.name);
-        for (const ref of refs) {
-          this.symbolRefStore.insert(
-            chunkId,
-            ref.name,
-            chunk.startLine + ref.line
-          );
-        }
-
         pending.push({
           chunkId,
           text: description + "\n" + chunk.content.slice(0, 512),
         });
+      }
+      const indexedChunks = result.chunks.map((chunk, index) => ({
+        chunkId: pending[index]!.chunkId,
+        chunk,
+      }));
+      for (const ref of collectReferencesForFile(content, indexedChunks)) {
+        this.symbolRefStore.insert(fileId, ref.sourceChunkId, ref.targetName, ref.line);
       }
 
       // Single batched embed call. The embedding provider handles its own
