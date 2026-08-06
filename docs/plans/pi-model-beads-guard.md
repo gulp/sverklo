@@ -170,6 +170,17 @@ point.
   reason codes and cleanup behavior.
 - Add an exclusive setup/checkpoint lock and atomic checkpoint replacement so
   concurrent `setup` operations cannot produce a partially trusted checkpoint.
+- Define one `GuardBroker` protocol for both direct and vmpi transports. The
+  first protocol version exposes only `ready`, `status`, and `claim`; it does
+  not expose arbitrary `br` or shell execution.
+- Start a per-run loopback broker on an ephemeral port and issue a random
+  capability token. If vmpi `localServices` is used, expose only this endpoint
+  under a synthetic guest hostname and revoke it when the run ends.
+- Provide a transport-only client used by the direct and vmpi adapters so
+  authorization and response semantics cannot diverge between backends.
+- Require each request to carry a protocol version, request ID, capability
+  token, live model metadata, and bounded operation payload. Enforce maximum
+  frame size, request timeout, and response correlation.
 
 ### Security and reliability constraints
 
@@ -190,6 +201,8 @@ point.
 - A VM startup hang, checkpoint mismatch, session-merge failure, or broker
   outage must fail closed for mutations and must never be reported as a
   successful claim.
+- The guest must not receive the Beads database or an unrestricted MCP/Agent
+  Mail service. The broker is the only host-side mutation seam.
 - Host resource limits are explicit and observable. The default one-VM budget
   must be documented, and concurrent VM count must be bounded to avoid turning
   containment into a host memory/swap regression.
@@ -209,6 +222,10 @@ point.
   guest and cannot execute an extra command.
 - Resource-limit tests verify that VM count, memory budget, and cleanup are
   enforced under repeated success, timeout, and cancellation paths.
+- A wrong capability, expired run, unsupported protocol, mismatched model, or
+  malformed frame is rejected without invoking `br`.
+- Direct and vmpi adapters use the same broker request/response fixtures and
+  produce identical authorization outcomes.
 
 ## 6. Non-Pi fallback wrapper
 
