@@ -109,6 +109,7 @@ if (command && command !== "--help" && command !== "-h") {
     const HELP_BLURBS: Record<string, string> = {
       init: "Set up sverklo in your project (.mcp.json + CLAUDE.md, auto-detects Claude Code/Cursor/Windsurf/Antigravity). With --global: one-time-per-machine setup — write SVERKLO_SNIPPET to ~/.claude/CLAUDE.md and ~/.codex/AGENTS.md, register the project, gitignore .sverklo/, import memories. Skips per-project boilerplate.",
       doctor: "Diagnose MCP setup issues. Run after `init` to verify the agent can reach sverklo.",
+      resources: "Show cheap resource diagnostics (budgets, pool/queue/retrieval pressure, health). Flags: --json.",
       prove: "Show a first-run repo-memory proof: central files, a real symbol with callers, and a paste-ready agent prompt. Flags: --no-write, --guided, --markdown, --receipt, --format text|markdown.",
       audit: "Run codebase audit and emit a graded report. Flags: --format markdown|html|json|graph|arch|obsidian, --output PATH, --open, --badge, --publish.",
       "audit-diff": "Incremental architectural quality gate. Audits `git diff` for new cycles + fan-in spikes. Flags: --against REF, --fan-in-threshold N, --format human|json, --show-existing, --verbose. Exits 1 on regression.",
@@ -576,6 +577,7 @@ if (command === "reindex" || command === "re-index") {
 
 if (command === "list") {
   const { getRegistry, getRegistryPath } = await import("../src/registry/registry.js");
+  const { listWorktrees } = await import("../src/registry/worktree.js");
   const repos = getRegistry();
   const entries = Object.entries(repos);
   if (entries.length === 0) {
@@ -588,16 +590,13 @@ if (command === "list") {
     const { getProjectConfig } = await import("../src/utils/config.js");
     const now = Date.now();
     for (const [name, entry] of entries) {
-      // Issue #49: the registry's `lastIndexed` is set on `register`
-      // but never updated after subsequent reindexes, so it was
-      // showing a stale time. The actual index db's mtime is the
-      // correct source of truth — derive from there if it exists,
-      // otherwise fall back to the registry stamp.
       let timestamp = new Date(entry.lastIndexed).getTime();
+      let indexSize = 0;
       try {
         const cfg = getProjectConfig(entry.path);
         if (existsSync(cfg.dbPath)) {
           timestamp = statSync(cfg.dbPath).mtimeMs;
+          indexSize = statSync(cfg.dbPath).size;
         }
       } catch {
         // Project path may not be accessible from here — keep the
@@ -611,10 +610,65 @@ if (command === "list") {
       console.log(`  ${name}`);
       console.log(`    path: ${entry.path}`);
       console.log(`    last indexed: ${ageStr}`);
+      if (indexSize > 0) {
+        console.log(`    index size: ${(indexSize / 1024).toFixed(1)} KiB`);
+      }
+      const listed = listWorktrees(entry.path);
+      if (listed.kind === "ok" && listed.entries.length > 0) {
+        console.log(`    worktrees:`);
+        for (const wt of listed.entries) {
+          const sel = wt.branch ?? wt.path.split(/[\\/]/).pop() ?? wt.path;
+          const label = wt.detached ? `${sel} (detached)` : sel;
+          let wtSize = 0;
+          try {
+            const cfg = getProjectConfig(wt.path);
+            if (existsSync(cfg.dbPath)) wtSize = statSync(cfg.dbPath).size;
+          } catch {
+            /* ignore */
+          }
+          const sizeStr =
+            wtSize > 0 ? `, index ${(wtSize / 1024).toFixed(1)} KiB` : "";
+          console.log(`      - ${name}@${label} → ${wt.path}${sizeStr}`);
+        }
+      }
       console.log("");
     }
     console.log(`Registry: ${getRegistryPath()}`);
   }
+  process.exit(0);
+}
+
+if (command === "reclaim-indexes") {
+  const confirm = args.includes("--confirm") || args.includes("-y");
+  const {
+    reclaimOrphanIndexes,
+    ReclaimLivenessUnknownError,
+  } = await import("../src/registry/worktree-reclaim.js");
+  let result;
+  try {
+    result = reclaimOrphanIndexes({ confirm });
+  } catch (err) {
+    if (err instanceof ReclaimLivenessUnknownError) {
+      console.error(err.message);
+      process.exit(1);
+    }
+    throw err;
+  }
+  if (result.orphans.length === 0) {
+    console.log("No orphaned index directories found under ~/.sverklo.");
+    process.exit(0);
+  }
+  console.log(`Orphaned index directories (${result.orphans.length}):`);
+  for (const o of result.orphans) {
+    console.log(`  ${o.dataDir} (${(o.sizeBytes / 1024).toFixed(1)} KiB)`);
+  }
+  if (!confirm) {
+    console.log("");
+    console.log("Dry run only — re-run with --confirm to delete these directories.");
+    process.exit(0);
+  }
+  console.log("");
+  console.log(`Deleted ${result.deleted.length} director${result.deleted.length === 1 ? "y" : "ies"}.`);
   process.exit(0);
 }
 
@@ -778,6 +832,28 @@ if (command === "doctor" || command === "diagnose" || command === "check") {
   const { runDoctor } = await import("../src/doctor.js");
   runDoctor(projectPath, { agent });
   process.exit(0);
+}
+
+if (command === "resources" || command === "resource-status") {
+  const asJson = args.includes("--json");
+  const {
+    collectResourceDiagnostics,
+    formatResourceDiagnosticsMarkdown,
+  } = await import("../src/telemetry/resource-diagnostics.js");
+  try {
+    const snap = collectResourceDiagnostics();
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify(snap, null, 2)}\n`);
+    } else {
+      process.stdout.write(`${formatResourceDiagnosticsMarkdown(snap)}\n`);
+    }
+    process.exit(snap.health === "failing" ? 2 : snap.health === "degraded" ? 1 : 0);
+  } catch (err) {
+    process.stderr.write(
+      `sverklo resources: ${err instanceof Error ? err.message : String(err)}\n`
+    );
+    process.exit(1);
+  }
 }
 
 if (command === "workspace") {
@@ -3066,6 +3142,7 @@ Usage:
   sverklo doctor             Diagnose MCP setup issues
   sverklo doctor --agent codex
                              Show agent-specific setup/check prompt guidance
+  sverklo resources [--json] Cheap resource diagnostics (budgets, pressure, health)
   sverklo prove [path]       Show central files, a real caller graph, and an agent prompt
                              Use --guided for selection notes, --no-write for trial mode,
                              and --markdown or --receipt for a shareable artifact.
@@ -3077,6 +3154,7 @@ Usage:
   sverklo register [path]    Add a directory to the global registry
   sverklo unregister <name>  Remove a repo from the global registry
   sverklo list               List all registered repositories
+  sverklo reclaim-indexes    Dry-run orphan ~/.sverklo index dirs (add --confirm to delete)
   sverklo workspace <subcmd> Manage cross-repo workspaces (see \`workspace --help\`)
 
 Audit / review:

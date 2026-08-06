@@ -89,4 +89,15 @@ describe("hybridSearchWithConfidence — #61 lane attribution", () => {
     // pick it up regardless of vector-lane health.
     expect(response.lanes!.ftsHits).toBeGreaterThan(0);
   });
+
+  it("preserves an incomplete marker when the vector scan hits its cap", async () => {
+    const response = await hybridSearchWithConfidence(indexer, {
+      query: "authenticate",
+      tokenBudget: 1000,
+      maxCandidates: 1,
+    });
+
+    expect(response.retrieval?.incomplete).toBe(true);
+    expect(response.retrieval?.reason).toBe("RETRIEVAL_BUDGET_EXCEEDED");
+  });
 });

@@ -20,6 +20,7 @@ import {
   writeFileSync,
   appendFileSync,
   mkdirSync,
+  statSync,
   unlinkSync,
 } from "node:fs";
 import { join, dirname } from "node:path";
@@ -33,6 +34,8 @@ const ENABLED_FILE = join(TELEMETRY_DIR, "telemetry.enabled");
 const DISABLED_FILE = join(TELEMETRY_DIR, "telemetry.disabled");
 const ID_FILE = join(TELEMETRY_DIR, "install-id");
 const LOG_FILE = join(TELEMETRY_DIR, "telemetry.log");
+/** Keep opt-in local telemetry bounded; old events are disposable diagnostics. */
+export const MAX_TELEMETRY_LOG_BYTES = 1024 * 1024;
 const NUDGED_FILE = join(TELEMETRY_DIR, "init-nudged");
 
 // Telemetry endpoint. Defaults to the production custom-domain URL on
@@ -84,6 +87,17 @@ function ensureDir(): void {
   try {
     mkdirSync(TELEMETRY_DIR, { recursive: true });
   } catch {}
+}
+
+function appendBoundedLog(line: string): void {
+  const bytes = Buffer.byteLength(line, "utf8") + 1;
+  try {
+    const current = statSync(LOG_FILE).size;
+    if (current + bytes > MAX_TELEMETRY_LOG_BYTES) writeFileSync(LOG_FILE, "");
+  } catch {
+    // The file may not exist yet; appendFileSync creates it below.
+  }
+  appendFileSync(LOG_FILE, line + "\n");
 }
 
 /**
@@ -203,7 +217,7 @@ export async function track(event: EventType, opts: TrackOptions = {}): Promise<
   // Mirror to local log BEFORE the network call so the user always has a
   // record of what we tried to send, even if the network is down.
   try {
-    appendFileSync(LOG_FILE, JSON.stringify(payload) + "\n");
+    appendBoundedLog(JSON.stringify(payload));
   } catch {}
 
   // Fire-and-forget POST. Hard 800ms timeout. Silent on failure.

@@ -6,6 +6,7 @@ import { emitForHits } from "../../memory/evidence-emit.js";
 import type { ChunkType } from "../../types/index.js";
 import { resolveBudget } from "../../utils/budget.js";
 import { validateEnum, requireString } from "./_validation.js";
+import { formatIncompleteRetrievalMarker } from "../../search/retrieval-budget.js";
 
 export const searchTool = {
   name: "search",
@@ -146,6 +147,12 @@ export async function handleSearch(
         `\n\n## Extra context (${tokensUsed}/${tokensBudget} tokens used)\n` +
         sections.join("\n\n");
     }
+  }
+
+  // The vector lane is deliberately bounded. In mark mode it may return
+  // useful partial hits, but that must never look like an exhaustive search.
+  if (response.retrieval?.incomplete) {
+    body += `\n\n${formatIncompleteRetrievalMarker(response.retrieval)}`;
   }
 
   // Confidence footer — issue #4. Keep it terse and only attach

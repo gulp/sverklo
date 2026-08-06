@@ -53,6 +53,22 @@ describe("handleIndexStatus", () => {
     expect(out).toContain("symbols");
   });
 
+  it("surfaces selector and worktree when provided (sverklo-c66.4)", () => {
+    const out = handleIndexStatus(indexer, {
+      selector: "fixture@pr-1",
+      worktree: "pr-1",
+    });
+    expect(out).toContain("Selector: `fixture@pr-1`");
+    expect(out).toContain("Worktree: `pr-1`");
+    expect(out).toContain(indexer.rootPath);
+  });
+
+  it("omits worktree field on bare selector sessions", () => {
+    const out = handleIndexStatus(indexer, { selector: "fixture" });
+    expect(out).toContain("Selector: `fixture`");
+    expect(out).not.toContain("Worktree:");
+  });
+
   it("includes recommended-workflow suggestions", () => {
     const out = handleIndexStatus(indexer);
     expect(out).toContain("search");
@@ -115,5 +131,12 @@ describe("handleIndexStatus", () => {
       }
     }
     expect(out.length).toBeGreaterThan(0);
+  });
+
+  it("includes a Resources diagnostics section (sverklo-1ht.2.2)", () => {
+    const out = handleIndexStatus(indexer);
+    expect(out).toContain("## Resources");
+    expect(out).toMatch(/pressure=ok|pressure=pressure|pressure=critical/);
+    expect(out).toContain("budgets:");
   });
 });

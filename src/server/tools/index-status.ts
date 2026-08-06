@@ -3,6 +3,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Indexer } from "../../indexer/indexer.js";
 import { isToolEnabled } from "../tool-overrides.js";
+import {
+  collectResourceDiagnostics,
+  formatResourceDiagnosticsMarkdown,
+} from "../../telemetry/resource-diagnostics.js";
 
 // Issue #17: the process-start timestamp. Used to detect whether the
 // sverklo binary on disk has been updated since this MCP server was
@@ -104,7 +108,14 @@ export const indexStatusTool = {
   },
 };
 
-export function handleIndexStatus(indexer: Indexer): string {
+export function handleIndexStatus(
+  indexer: Indexer,
+  options: {
+    /** Resolved selector for this call/session (sverklo-c66.4). */
+    selector?: string;
+    worktree?: string;
+  } = {},
+): string {
   const status = indexer.getStatus();
   const memCount = indexer.memoryStore.count();
   const coreMemories = indexer.memoryStore.getCore(50);
@@ -131,6 +142,15 @@ export function handleIndexStatus(indexer: Indexer): string {
   // ─── Project header ───
   parts.push(`# ${status.projectName}`);
   parts.push(`\`${status.rootPath}\``);
+  if (options.selector) {
+    parts.push(`- Selector: \`${options.selector}\``);
+  }
+  if (options.worktree) {
+    parts.push(`- Worktree: \`${options.worktree}\``);
+  }
+  if (status.branch) {
+    parts.push(`- Branch: \`${status.branch}\``);
+  }
   parts.push("");
 
   // ─── Index state ───
@@ -138,6 +158,11 @@ export function handleIndexStatus(indexer: Indexer): string {
   parts.push(`- ${status.fileCount} files · ${status.chunkCount} symbols · ${symbolRefCount} references`);
   parts.push(`- Languages: ${status.languages.join(", ") || "none"}`);
   parts.push(`- Status: ${status.indexing ? `indexing (${status.progress?.done}/${status.progress?.total})` : "ready"}`);
+  if (status.indexing) {
+    parts.push(
+      `- Note: cold index in progress — tool calls may return \`INDEXING_IN_PROGRESS\` until ready. Poll \`status\` (non-blocking) and watch progress increase.`,
+    );
+  }
   // Embedding provider: read from the live indexer so the displayed
   // provider reflects what was *actually* selected, not what env vars
   // *asked for*. If the user requested openai but the init failed and
@@ -249,6 +274,19 @@ export function handleIndexStatus(indexer: Indexer): string {
 
   parts.push(...tips);
   parts.push("");
+
+  // ─── Resource budgets / pressure (sverklo-1ht.2.2) ───
+  // Cheap O(1) snapshot: no heap dumps, recursive walks, or embeddings.
+  try {
+    const resources = collectResourceDiagnostics();
+    parts.push(formatResourceDiagnosticsMarkdown(resources));
+    parts.push("");
+  } catch {
+    // Status must still succeed if resource config is mis-set mid-process.
+    parts.push("## Resources");
+    parts.push("- _unavailable (resource config invalid — check SVERKLO_* env)_");
+    parts.push("");
+  }
 
   // ─── Core memories preview ───
   if (coreMemories.length > 0) {

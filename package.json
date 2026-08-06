@@ -32,7 +32,10 @@
     "bench:playground": "node scripts/generate-playground-data.mjs",
     "bench:research": "node --experimental-strip-types --no-warnings benchmark/src/research/index.ts",
     "bench:patterns": "node --experimental-strip-types --no-warnings benchmark/src/patterns/index.ts",
-    "bench:swe": "node --experimental-strip-types --no-warnings benchmark/src/swe/index.ts"
+    "bench:swe": "node --experimental-strip-types --no-warnings benchmark/src/swe/index.ts",
+    "bench:memory-baseline": "node --experimental-strip-types --no-warnings benchmark/memory-baseline/run.ts",
+    "bench:observe-compare": "node --experimental-strip-types --no-warnings benchmark/memory-baseline/observe-compare-cli.ts",
+    "bench:sqlite-cache": "node benchmark/sqlite-cache.ts"
   },
   "keywords": [
     "sverklo",

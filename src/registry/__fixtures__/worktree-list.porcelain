@@ -1,0 +1,37 @@
+worktree /fixture/main
+HEAD 673c69a79bd4343924a2ee71dba23855ad15ef4f
+branch refs/heads/main
+
+worktree /fixture/detached
+HEAD 673c69a79bd4343924a2ee71dba23855ad15ef4f
+detached
+
+worktree /fixture/feature-demo
+HEAD 673c69a79bd4343924a2ee71dba23855ad15ef4f
+branch refs/heads/feature/demo
+
+worktree /fixture/locked
+HEAD 673c69a79bd4343924a2ee71dba23855ad15ef4f
+branch refs/heads/locked-branch
+locked fixture-lock
+
+worktree /fixture/prunable
+HEAD 673c69a79bd4343924a2ee71dba23855ad15ef4f
+branch refs/heads/prune-me
+prunable gitdir file points to non-existent location
+
+worktree /fixture/feat-at
+HEAD 673c69a79bd4343924a2ee71dba23855ad15ef4f
+branch refs/heads/feat/x@2
+
+worktree /fixture/branch-is-foo
+HEAD aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+branch refs/heads/foo
+
+worktree /fixture/foo
+HEAD bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+branch refs/heads/other-branch
+
+worktree /fixture/bare-repo
+bare
+

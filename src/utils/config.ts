@@ -21,5 +21,6 @@ export function getProjectConfig(rootPath: string): ProjectConfig {
     name,
     dataDir,
     dbPath: join(dataDir, "index.db"),
+    lockPath: join(dataDir, "index.lock"),
   };
 }

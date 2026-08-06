@@ -10,6 +10,12 @@ import {
 } from "./boost.js";
 import { dedupChunks, groupByDirectory, middleTruncate } from "./compact.js";
 import { formatEnoughness, type EnoughnessConfidence } from "./enoughness.js";
+import { TopKIdHeap } from "./topk-heap.js";
+import {
+  RetrievalBudgetGuard,
+  type RetrievalBudgetSnapshot,
+  resolveRetrievalMaxCandidates,
+} from "./retrieval-budget.js";
 
 interface SearchOptions {
   query: string;
@@ -24,6 +30,11 @@ interface SearchOptions {
    * undefined to disable. See ./boost.ts.
    */
   currentFile?: string;
+  /** Hard ceiling on vector-scored candidates (defaults to resource config). */
+  maxCandidates?: number;
+  deadlineAtMs?: number;
+  signal?: AbortSignal;
+  onBudgetExceed?: import("./retrieval-budget.js").RetrievalBudgetExceedMode;
 }
 
 // Reciprocal Rank Fusion constant
@@ -169,6 +180,8 @@ export interface HybridSearchResult {
   // Optional so existing tests that mock the result without lanes still
   // compile. Production-path callers always populate it (#61).
   lanes?: HybridLaneStats;
+  /** Present when the bounded vector scan stopped before exhausting candidates. */
+  retrieval?: RetrievalBudgetSnapshot;
 }
 
 /**
@@ -184,7 +197,11 @@ export interface HybridSearchResult {
 async function rankCandidates(
   indexer: IndexFiles & IndexCode,
   options: SearchOptions
-): Promise<{ candidates: SearchResult[]; lanes: HybridLaneStats }> {
+): Promise<{
+  candidates: SearchResult[];
+  lanes: HybridLaneStats;
+  retrieval: RetrievalBudgetSnapshot;
+}> {
   const { query, scope, language, type } = options;
 
   // Signal A: BM25 text search
@@ -231,21 +248,35 @@ async function rankCandidates(
   // Only compute cosine similarity for candidate chunks (~100-500 vs thousands)
   // Track vector-pool coverage so the caller can surface a "vector lane saw
   // X/Y chunks" diagnostic (issue #61, paired with #60 coverage tracking).
-  const vectorScores: { chunkId: number; score: number }[] = [];
+  // Bounded Top-K heap (sverklo-1ht.5.2): retain at most 50 vector scores
+  // without sorting a full score array. RetrievalBudgetGuard (5.3) enforces
+  // maxCandidates / deadline / cancel without silently truncating.
+  const retrievalGuard = new RetrievalBudgetGuard({
+    maxCandidates: resolveRetrievalMaxCandidates(options.maxCandidates),
+    deadlineAtMs: options.deadlineAtMs,
+    signal: options.signal,
+    onExceed: options.onBudgetExceed ?? "mark",
+    operation: "hybrid_vector_scan",
+  });
+  const vectorHeap = new TopKIdHeap(50);
   let vectorPoolScanned = 0;
   let vectorPoolEmpty = 0;
   for (const chunkId of candidateChunkIds) {
+    if (!retrievalGuard.observe()) break;
     const vec = indexer.embeddingStore.get(chunkId);
     if (!vec) {
       vectorPoolEmpty++;
       continue;
     }
     vectorPoolScanned++;
-    vectorScores.push({ chunkId, score: cosineSimilarity(queryVector, vec) });
+    vectorHeap.offer(chunkId, cosineSimilarity(queryVector, vec));
   }
+  retrievalGuard.logOutcome();
 
-  vectorScores.sort((a, b) => b.score - a.score);
-  const topVector = vectorScores.slice(0, 50);
+  const topVector = vectorHeap.toSortedDesc().map((r) => ({
+    chunkId: r.id,
+    score: r.score,
+  }));
 
   // Reciprocal Rank Fusion + per-lane attribution tracking (#61).
   const rrfScores = new Map<number, number>();
@@ -313,6 +344,7 @@ async function rankCandidates(
   candidates.sort((a, b) => b.score - a.score);
   return {
     candidates,
+    retrieval: retrievalGuard.snapshot,
     lanes: {
       candidatePool: rrfScores.size,
       ftsHits: ftsIds.size,
@@ -364,7 +396,7 @@ export async function hybridSearchWithConfidence(
 ): Promise<HybridSearchResult> {
   // Single rank pass; confidence reads the unbounded list, the output
   // is packed to the caller's budget. No double work.
-  const { candidates: ranked, lanes } = await rankCandidates(indexer, options);
+  const { candidates: ranked, lanes, retrieval } = await rankCandidates(indexer, options);
 
   const shape = classifyQueryShape(options.query);
   const confidence = computeConfidence(ranked, shape);
@@ -405,6 +437,7 @@ export async function hybridSearchWithConfidence(
     confidenceReason: confidence.reason,
     fallbackHint,
     lanes,
+    retrieval: retrieval.incomplete ? retrieval : undefined,
   };
 }
 

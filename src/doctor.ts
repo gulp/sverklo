@@ -8,6 +8,8 @@ import { track } from "./telemetry/index.js";
 import { findOnPath } from "./utils/find-on-path.js";
 import { loadSverkloConfig } from "./utils/config-file.js";
 import { getProjectConfig } from "./utils/config.js";
+import { getRegistry } from "./registry/registry.js";
+import { listWorktrees } from "./registry/worktree.js";
 
 /**
  * Read the version from the package.json bundled with the running
@@ -225,6 +227,47 @@ export function runDoctor(projectPath: string, options: DoctorOptions = {}): voi
     status: ownVersion === "unknown" ? "warn" : "ok",
     message: `sverklo v${ownVersion}`,
   });
+
+  // 2b. Worktree selector policy (sverklo-c66.4)
+  {
+    const disabled = process.env.SVERKLO_DISABLE_WORKTREE_SELECTOR === "1";
+    checks.push({
+      name: "worktree selector",
+      status: "ok",
+      message: disabled
+        ? "disabled (SVERKLO_DISABLE_WORKTREE_SELECTOR=1)"
+        : "enabled (repo@worktree)",
+    });
+    const gitBin = findOnPath("git");
+    if (gitBin) {
+      checks.push({
+        name: "git executable",
+        status: "ok",
+        message: gitBin,
+      });
+    } else {
+      checks.push({
+        name: "git executable",
+        status: "warn",
+        message: "git not found on PATH — worktree selectors cannot resolve",
+        fix: "install git, or set SVERKLO_DISABLE_WORKTREE_SELECTOR=1 if unused",
+      });
+    }
+    try {
+      for (const entry of Object.values(getRegistry())) {
+        const listed = listWorktrees(entry.path);
+        if (listed.kind === "error" && listed.reason === "not_a_git_repository") {
+          checks.push({
+            name: `repo git (${entry.name})`,
+            status: "warn",
+            message: `${entry.name} is not a git repository — bare selectors only`,
+          });
+        }
+      }
+    } catch {
+      /* registry optional during doctor */
+    }
+  }
 
   // 3. ONNX model
   const modelPath = join(homedir(), ".sverklo", "models", "model.onnx");

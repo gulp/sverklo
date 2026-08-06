@@ -13,7 +13,18 @@ import { HintEngine } from "./hints.js";
 import { Indexer } from "../indexer/indexer.js";
 import { startWatcher } from "../indexer/watcher.js";
 import { getProjectConfig } from "../utils/config.js";
-import { log, logError } from "../utils/logger.js";
+import { log, logError, logSummary } from "../utils/logger.js";
+import { incrementLifecycleCounter } from "../telemetry/lifecycle.js";
+import {
+  formatResourceConfigDiagnostic,
+  loadResourceConfig,
+  resourceConfigWarnings,
+} from "../utils/resource-config.js";
+import {
+  formatIndexInProgress,
+  parseIndexWaitTimeout,
+  waitForIndexReady,
+} from "./index-wait.js";
 import { searchTool, handleSearch } from "./tools/search.js";
 import { overviewTool, handleOverview } from "./tools/overview.js";
 import { lookupTool, handleLookup } from "./tools/lookup.js";
@@ -78,13 +89,24 @@ import { responseStore } from "./response-store.js";
 import { listReposTool, handleListRepos } from "./tools/list-repos.js";
 import { IndexerPool } from "../registry/indexer-pool.js";
 import { getRegistry } from "../registry/registry.js";
+import {
+  formatRepoSelector,
+  resolveRepoSelector,
+} from "../registry/repo-target.js";
+import { requireRepoTargetWithPolicy } from "../registry/worktree-policy.js";
 import { startHttpServer } from "./http-server.js";
 import { track } from "../telemetry/index.js";
 import { applyToolOverrides } from "./tool-overrides.js";
 import { traceStart } from "../utils/trace.js";
 import { logActivity } from "../utils/activity-log.js";
 import { ToolStatsWriter } from "../utils/tool-stats.js";
+import { beginLifecycle, lifecycleStorage } from "../telemetry/lifecycle.js";
 import { pinTool, unpinTool, handlePin, handleUnpin } from "./tools/pin.js";
+
+/** Bound for first-tool-call waits on a cold index (`sverklo-rag`). */
+function indexWaitTimeoutMs(): number {
+  return parseIndexWaitTimeout(process.env.SVERKLO_INDEX_WAIT_MS);
+}
 
 // ── v0.28.0 tool rename: deprecation aliases (issue #71) ─────────────
 //
@@ -248,8 +270,24 @@ const getIndexingStatusTool = {
 };
 
 export async function startMcpServer(rootPath: string): Promise<void> {
+  const resourceConfig = loadResourceConfig();
+  log(`[resource] ${formatResourceConfigDiagnostic(resourceConfig)}`);
+  if (resourceConfig.mode === "observe") {
+    incrementLifecycleCounter("observe_mode_starts");
+  }
+  if (
+    resourceConfig.mode === "legacy" ||
+    resourceConfig.mode === "unbounded" ||
+    resourceConfig.retrievalMode === "legacy"
+  ) {
+    incrementLifecycleCounter("legacy_mode_starts");
+  }
+  for (const warning of resourceConfigWarnings(resourceConfig)) {
+    logSummary(warning);
+  }
+
   const config = getProjectConfig(rootPath);
-  const indexer = new Indexer(config);
+  const indexer = new Indexer(config, { lockMode: "owner" });
   const hints = new HintEngine();
 
   // Per-project structured tool-stats. Updated on every tool call, flushed
@@ -277,8 +315,15 @@ export async function startMcpServer(rootPath: string): Promise<void> {
   // Start dashboard HTTP server alongside MCP
   startHttpServer(indexer);
 
-  // Start file watcher
-  startWatcher(indexer, rootPath);
+  // Start file watcher — surface root disappearance (sverklo-c66.3).
+  const watcher = startWatcher(indexer, rootPath, {
+    onFailure: (failure) => {
+      logError(
+        `Single-repo watcher.failure reason=${failure.reason}` +
+          (failure.detail ? ` detail=${failure.detail}` : ""),
+      );
+    },
+  });
 
   // Read version from package.json so we don't ship a stale string
   let serverVersion = "0.0.0";
@@ -332,7 +377,27 @@ export async function startMcpServer(rootPath: string): Promise<void> {
 
   server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
     if (request.params.uri === "sverklo://context") {
-      await indexPromise;
+      const waitOutcome = await waitForIndexReady(
+        indexer,
+        () => indexPromise,
+        { timeoutMs: indexWaitTimeoutMs() },
+      );
+      if (waitOutcome.kind === "in_progress") {
+        return {
+          contents: [
+            {
+              uri: "sverklo://context",
+              mimeType: "text/plain",
+              text: formatIndexInProgress(waitOutcome),
+            },
+          ],
+        };
+      }
+      if (waitOutcome.kind === "failed") {
+        throw waitOutcome.error instanceof Error
+          ? waitOutcome.error
+          : new Error(String(waitOutcome.error));
+      }
 
       const parts: string[] = [];
 
@@ -481,7 +546,8 @@ export async function startMcpServer(rootPath: string): Promise<void> {
     // one-time stderr warning per legacy name. Pass-through for canonical
     // and compat-alias names.
     const name = resolveToolName(rawName, warnedAliases);
-
+    const lifecycle = beginLifecycle(name, indexer.rootPath, indexWaitTimeoutMs());
+    return lifecycleStorage.run(lifecycle, async () => {
     // Ensure index is ready for search operations.
     // Status tools and clear_index don't need to wait — they manage indexing themselves.
     const skipWait =
@@ -490,7 +556,23 @@ export async function startMcpServer(rootPath: string): Promise<void> {
       name === "clear_index" ||
       name === "index_codebase";
     if (!skipWait) {
-      await indexPromise;
+      const waitOutcome = await waitForIndexReady(
+        indexer,
+        () => indexPromise,
+        { timeoutMs: indexWaitTimeoutMs() },
+      );
+      if (waitOutcome.kind === "in_progress") {
+        lifecycle.finish({ phase: "wait", outcome: "timeout", error_code: "INDEXING_IN_PROGRESS" });
+        return {
+          content: [{ type: "text" as const, text: formatIndexInProgress(waitOutcome) }],
+        };
+      }
+      if (waitOutcome.kind === "failed") {
+        lifecycle.finish({ phase: "wait", outcome: "error", error_code: "INDEXING_FAILED" });
+        throw waitOutcome.error instanceof Error
+          ? waitOutcome.error
+          : new Error(String(waitOutcome.error));
+      }
     }
 
     // Telemetry: time the dispatch and emit a single tool.call event with
@@ -744,6 +826,8 @@ export async function startMcpServer(rootPath: string): Promise<void> {
         outcome: "ok",
       });
 
+      lifecycle.finish({ phase: "dispatch", outcome: "ok" });
+
       return {
         content: [{ type: "text", text: result }],
       };
@@ -760,6 +844,11 @@ export async function startMcpServer(rootPath: string): Promise<void> {
         outcome: "error",
         errorCode: err instanceof Error && err.name !== "Error" ? err.name : undefined,
       });
+      lifecycle.finish({
+        phase: "dispatch",
+        outcome: "error",
+        error_code: err instanceof Error ? err.name : "UNKNOWN",
+      });
       if (!isCompatAlias(name)) {
         void track("tool.call", {
           tool: name,
@@ -775,6 +864,7 @@ export async function startMcpServer(rootPath: string): Promise<void> {
         isError: true,
       };
     }
+    });
   });
 
   // Connect via stdio
@@ -784,14 +874,16 @@ export async function startMcpServer(rootPath: string): Promise<void> {
   log(`MCP server started for ${rootPath}`);
 
   // Handle shutdown
-  process.on("SIGINT", () => {
+  let shuttingDown = false;
+  const shutdown = async (): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await watcher.close();
     indexer.close();
     process.exit(0);
-  });
-  process.on("SIGTERM", () => {
-    indexer.close();
-    process.exit(0);
-  });
+  };
+  process.on("SIGINT", () => { void shutdown(); });
+  process.on("SIGTERM", () => { void shutdown(); });
 }
 
 // ── Repo property for global (multi-repo) mode ───────────────────────
@@ -799,8 +891,8 @@ export async function startMcpServer(rootPath: string): Promise<void> {
 const repoProperty = {
   type: "string" as const,
   description:
-    "Repository name (from the list_repos tool). " +
-    "Optional if only one repo is indexed.",
+    "Repository selector: a registered name, or name@worktree " +
+    '(e.g. "sverklo@pr-1"). Optional if only one repo is indexed.',
 };
 
 /**
@@ -816,6 +908,22 @@ function injectRepoParam<T extends { name: string; description: string; inputSch
 // ── Global MCP server (multi-repo mode) ──────────────────────────────
 
 export async function startGlobalMcpServer(): Promise<void> {
+  const resourceConfig = loadResourceConfig();
+  log(`[resource] ${formatResourceConfigDiagnostic(resourceConfig)}`);
+  if (resourceConfig.mode === "observe") {
+    incrementLifecycleCounter("observe_mode_starts");
+  }
+  if (
+    resourceConfig.mode === "legacy" ||
+    resourceConfig.mode === "unbounded" ||
+    resourceConfig.retrievalMode === "legacy"
+  ) {
+    incrementLifecycleCounter("legacy_mode_starts");
+  }
+  for (const warning of resourceConfigWarnings(resourceConfig)) {
+    logSummary(warning);
+  }
+
   const pool = new IndexerPool();
   const hints = new HintEngine();
 
@@ -870,7 +978,13 @@ export async function startGlobalMcpServer(): Promise<void> {
     name: p.name,
     description: p.description,
     arguments: [
-      { name: "repo", description: "Repository name (from the list_repos tool). Optional if only one repo is indexed.", required: false },
+      {
+        name: "repo",
+        description:
+          "Repository selector: a registered name, or name@worktree " +
+          '(e.g. "sverklo@pr-1"). Optional if only one repo is indexed.',
+        required: false,
+      },
       ...p.arguments,
     ],
   }));
@@ -887,13 +1001,18 @@ export async function startGlobalMcpServer(): Promise<void> {
     const args = (request.params.arguments || {}) as Record<string, string | undefined>;
     const repoArg = args.repo;
     let text = prompt.build(args);
-    // In global mode, prepend a repo instruction so the agent passes repo to every tool call
+    // In global mode, prepend a repo instruction so the agent passes repo to every tool call.
+    // When the selector is worktree-bound, echo the full repo@worktree form so agents
+    // do not copy a bare name and reintroduce the wrong-tree bug.
     if (repoArg) {
-      text = `**Important:** For every sverklo tool call in this workflow, include \`repo:"${repoArg}"\` as a parameter.\n\n${text}`;
+      const resolved = resolveRepoSelector(repoArg);
+      const selector =
+        resolved.kind === "ok" ? formatRepoSelector(resolved.target) : repoArg;
+      text = `**Important:** For every sverklo tool call in this workflow, include \`repo:"${selector}"\` as a parameter.\n\n${text}`;
     } else {
       const repos = pool.listRepos();
       if (repos.length > 1) {
-        text = `**Note:** Multiple repos are indexed (${repos.join(", ")}). Specify \`repo:"<name>"\` in each tool call, or re-run this prompt with the \`repo\` argument.\n\n${text}`;
+        text = `**Note:** Multiple repos are indexed (${repos.join(", ")}). Specify \`repo:"<name>"\` or \`repo:"name@worktree"\` in each tool call, or re-run this prompt with the \`repo\` argument.\n\n${text}`;
       }
     }
     return {
@@ -965,6 +1084,8 @@ export async function startGlobalMcpServer(): Promise<void> {
     const rawName = request.params.name;
     const args = request.params.arguments;
     const name = resolveToolName(rawName, warnedAliases);
+    const lifecycle = beginLifecycle(name, undefined, indexWaitTimeoutMs());
+    return lifecycleStorage.run(lifecycle, async () => {
 
     // list_repos doesn't need an indexer
     if (name === "list_repos") {
@@ -974,10 +1095,13 @@ export async function startGlobalMcpServer(): Promise<void> {
         hints.record(name, argRecord);
       }
       void track("tool.call", { tool: name, outcome: "ok", duration_ms: 0 });
+      lifecycle.finish({ phase: "dispatch", outcome: "ok" });
       return { content: [{ type: "text", text: result }] };
     }
 
-    const repoName = (args as Record<string, unknown> | undefined)?.repo as string | undefined;
+    const repoArg = (args as Record<string, unknown> | undefined)?.repo as
+      | string
+      | undefined;
 
     const __telemetryStart = Date.now();
     let __telemetryOutcome: "ok" | "error" | "timeout" = "ok";
@@ -1009,12 +1133,16 @@ export async function startGlobalMcpServer(): Promise<void> {
         "```\n\n" +
         "Then call `status` again to see the index. " +
         "The MCP server picks up new registrations without a restart.";
+      lifecycle.finish({ phase: "dispatch", outcome: "ok" });
       return { content: [{ type: "text" as const, text: hintText }] };
     }
 
     try {
-      const indexer = pool.getIndexer(repoName);
+      // Same grammar as HTTP `?repo=` — resolve before the pool so
+      // `repo:"name@worktree"` and init URL cannot diverge.
+      const repoTarget = requireRepoTargetWithPolicy(repoArg);
 
+      const toolResponse = await pool.withIndexer(repoTarget, async (indexer) => {
       // Wait for index on search-like operations
       const skipWait =
         name === "status" ||
@@ -1022,7 +1150,23 @@ export async function startGlobalMcpServer(): Promise<void> {
         name === "clear_index" ||
         name === "index_codebase";
       if (!skipWait) {
-        await pool.waitForIndex(repoName);
+        const waitOutcome = await waitForIndexReady(
+          indexer,
+          () => pool.waitForIndex(repoTarget),
+          { timeoutMs: indexWaitTimeoutMs() },
+        );
+        if (waitOutcome.kind === "in_progress") {
+          lifecycle.finish({ phase: "wait", outcome: "timeout", error_code: "INDEXING_IN_PROGRESS" });
+          return {
+            content: [{ type: "text" as const, text: formatIndexInProgress(waitOutcome) }],
+          };
+        }
+        if (waitOutcome.kind === "failed") {
+          lifecycle.finish({ phase: "wait", outcome: "error", error_code: "INDEXING_FAILED" });
+          throw waitOutcome.error instanceof Error
+            ? waitOutcome.error
+            : new Error(String(waitOutcome.error));
+        }
       }
 
       let result: string;
@@ -1047,7 +1191,12 @@ export async function startGlobalMcpServer(): Promise<void> {
           result = handleDependencies(indexer, args || {});
           break;
         case "status":
-          result = handleIndexStatus(indexer);
+          result = handleIndexStatus(indexer, {
+            selector: repoTarget
+              ? formatRepoSelector(repoTarget)
+              : undefined,
+            worktree: repoTarget?.worktree,
+          });
           break;
         case "remember":
           result = await handleRemember(indexer, args || {});
@@ -1248,14 +1397,24 @@ export async function startGlobalMcpServer(): Promise<void> {
         duration_ms: Date.now() - __telemetryStart,
       });
 
+      lifecycle.finish({ phase: "dispatch", outcome: "ok" });
+
       return {
         content: [{ type: "text", text: result }],
       };
+      });
+      return toolResponse;
     } catch (err) {
       __telemetryOutcome = "error";
       trace.error(err);
       logActivity(
-        ((): string => { try { return pool.getIndexer(repoName).rootPath; } catch { return "unknown"; } })(),
+        ((): string => {
+          try {
+            return pool.getIndexer(requireRepoTargetWithPolicy(repoArg)).rootPath;
+          } catch {
+            return "unknown";
+          }
+        })(),
         "tool.error",
         { tool: name, error: err instanceof Error ? err.message : String(err) }
       );
@@ -1268,11 +1427,23 @@ export async function startGlobalMcpServer(): Promise<void> {
       }
       const message = err instanceof Error ? err.message : "Unknown error";
       logError(`Tool ${name} failed`, err);
+      const errorCode =
+        err instanceof Error && "code" in err && typeof (err as { code: unknown }).code === "string"
+          ? (err as { code: string }).code
+          : err instanceof Error
+            ? err.name
+            : "UNKNOWN";
+      lifecycle.finish({
+        phase: "dispatch",
+        outcome: "error",
+        error_code: errorCode,
+      });
       return {
         content: [{ type: "text", text: `Error: ${message}` }],
         isError: true,
       };
     }
+    });
   });
 
   // Connect via stdio

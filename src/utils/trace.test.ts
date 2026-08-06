@@ -31,7 +31,7 @@ describe("trace", () => {
     const { traceStart } = await import("./trace.js");
 
     const handle = traceStart("sverklo_search", { query: "test" });
-    expect(handle.traceId).toMatch(/^t-[0-9a-f]{6}$/);
+    expect(handle.traceId).toMatch(/^t-[0-9a-f]{32}$/);
 
     handle.end(1234);
 
@@ -44,7 +44,7 @@ describe("trace", () => {
     const req = JSON.parse(lines[0]);
     expect(req.phase).toBe("request");
     expect(req.tool).toBe("sverklo_search");
-    expect(req.args).toEqual({ query: "test" });
+    expect(req.args).toEqual({ query_chars: 4 });
     expect(req.trace).toBe(handle.traceId);
 
     const res = JSON.parse(lines[1]);
@@ -77,7 +77,29 @@ describe("trace", () => {
     expect(errLine.error).toBe("not found");
   });
 
-  it("sanitizes args — omits unknown keys, truncates long values", async () => {
+  it("redacts paths and credential-like exception text", async () => {
+    vi.stubEnv("SVERKLO_TRACE", "1");
+
+    vi.doMock("node:os", async () => {
+      const actual = await vi.importActual<typeof import("node:os")>("node:os");
+      return { ...actual, homedir: () => tempDir };
+    });
+
+    const { traceStart } = await import("./trace.js");
+    const handle = traceStart("sverklo_search", {});
+    handle.error(new Error("failed at /home/gulp/private.ts token=secret-token"));
+
+    const lines = readFileSync(join(tempDir, ".sverklo", "trace.log"), "utf-8")
+      .trim()
+      .split("\n");
+    const error = JSON.parse(lines[1]);
+    expect(error.error).not.toContain("/home/gulp/private.ts");
+    expect(error.error).not.toContain("secret-token");
+    expect(error.error).toMatch(/path:[0-9a-f]{12}/);
+    expect(error.error).toContain("token=[redacted]");
+  });
+
+  it("sanitizes args — omits unknown keys and records bounded metadata", async () => {
     vi.stubEnv("SVERKLO_TRACE", "1");
 
     vi.doMock("node:os", async () => {
@@ -99,6 +121,42 @@ describe("trace", () => {
     expect(req.args).toEqual({ category: "architecture" });
     expect(req.args.content).toBeUndefined();
     expect(req.args.secret_token).toBeUndefined();
+  });
+
+  it("never persists request content or absolute paths in trace metadata", async () => {
+    vi.stubEnv("SVERKLO_TRACE", "1");
+
+    vi.doMock("node:os", async () => {
+      const actual = await vi.importActual<typeof import("node:os")>("node:os");
+      return { ...actual, homedir: () => tempDir };
+    });
+
+    const { traceStart } = await import("./trace.js");
+    const handle = traceStart("sverklo_search", {
+      query: "password=super-secret source text",
+      symbol: "privateToken",
+      path: "/home/gulp/private/project.ts",
+      repo: "/home/gulp/private",
+      scope: "src/private",
+      pattern: "Authorization: Bearer secret",
+      token_budget: 2500,
+    });
+    handle.end(1);
+
+    const logPath = join(tempDir, ".sverklo", "trace.log");
+    const content = readFileSync(logPath, "utf-8");
+    expect(content).not.toContain("super-secret");
+    expect(content).not.toContain("/home/gulp/private");
+    const request = JSON.parse(content.trim().split("\n")[0]);
+    expect(request.args).toEqual({
+      query_chars: 33,
+      symbol_chars: 12,
+      path_chars: 29,
+      repo_chars: 18,
+      scope_chars: 11,
+      pattern_chars: 28,
+      token_budget: 2500,
+    });
   });
 
   it("no-ops when trace env vars are not set", async () => {

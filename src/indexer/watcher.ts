@@ -1,9 +1,9 @@
 import { watch } from "chokidar";
-import { basename, relative } from "node:path";
+import { relative } from "node:path";
 import { detectLanguage } from "../types/index.js";
 import { createIgnoreFilter } from "../utils/ignore.js";
 import { loadSverkloConfig } from "../utils/config-file.js";
-import { log } from "../utils/logger.js";
+import { log, logError } from "../utils/logger.js";
 import { toForwardSlashes } from "./file-discovery.js";
 import type { Indexer } from "./indexer.js";
 
@@ -21,7 +21,33 @@ function relForward(rootPath: string, absolutePath: string): string {
 /** File names that, when changed, should trigger a full reindex. */
 const CONFIG_FILES = new Set([".sverklo.yaml", ".sverklo.yml"]);
 
-export function startWatcher(indexer: Indexer, rootPath: string): void {
+export interface WatcherFailure {
+  event: "watcher.failure";
+  rootPath: string;
+  reason: "error" | "unlinkDir" | "root_gone";
+  detail?: string;
+}
+
+export interface WatcherHandle {
+  /** Stop filesystem events, cancel debounce timers, and drain queued work. */
+  close(): Promise<void>;
+  /** Last root-level failure, if any (sverklo-c66.3). */
+  getFailure(): WatcherFailure | null;
+}
+
+export interface StartWatcherOptions {
+  /**
+   * Called when the watched root is gone or the watcher errors fatally.
+   * Pool/MCP use this to sticky-fail worktree-backed sessions.
+   */
+  onFailure?: (failure: WatcherFailure) => void;
+}
+
+export function startWatcher(
+  indexer: Indexer,
+  rootPath: string,
+  options: StartWatcherOptions = {},
+): WatcherHandle {
   const ignoreFilter = createIgnoreFilter(rootPath);
 
   // Debounce map: path -> timeout
@@ -36,10 +62,34 @@ export function startWatcher(indexer: Indexer, rootPath: string): void {
   // backpressure gap. We serialize through a single Promise chain so
   // ONNX sees one call at a time but no events are dropped.
   let queueTail: Promise<void> = Promise.resolve();
+  let stopped = false;
+  let failure: WatcherFailure | null = null;
+
+  function reportFailure(
+    reason: WatcherFailure["reason"],
+    detail?: string,
+  ): void {
+    if (failure) return; // sticky first failure
+    failure = { event: "watcher.failure", rootPath, reason, detail };
+    logError(
+      `watcher.failure root=${rootPath} reason=${reason}` +
+        (detail ? ` detail=${detail}` : ""),
+    );
+    try {
+      options.onFailure?.(failure);
+    } catch (err) {
+      logError("watcher onFailure hook failed", err);
+    }
+  }
+
   function enqueueReindex(work: () => Promise<void>): Promise<void> {
     const next = queueTail.then(work, work);
-    queueTail = next.catch(() => {});
-    return next;
+    queueTail = next.catch((err) => {
+      // Keep the serial queue alive for later file events, but make the
+      // failed reindex observable instead of creating an unhandled rejection.
+      logError("watcher reindex failed", err);
+    });
+    return queueTail;
   }
 
   const watcher = watch(rootPath, {
@@ -61,6 +111,7 @@ export function startWatcher(indexer: Indexer, rootPath: string): void {
   });
 
   function handleConfigChange(absolutePath: string) {
+    if (stopped) return;
     const rel = relForward(rootPath, absolutePath);
     log(`Config file changed: ${rel} — triggering full reindex`);
     indexer.invalidateFreshnessCache();
@@ -82,6 +133,7 @@ export function startWatcher(indexer: Indexer, rootPath: string): void {
   }
 
   function handleChange(absolutePath: string) {
+    if (stopped) return;
     const rel = relForward(rootPath, absolutePath);
 
     // Config file changes trigger a full reindex
@@ -114,6 +166,7 @@ export function startWatcher(indexer: Indexer, rootPath: string): void {
   watcher.on("add", handleChange);
   watcher.on("change", handleChange);
   watcher.on("unlink", (absolutePath: string) => {
+    if (stopped) return;
     const rel = relForward(rootPath, absolutePath);
 
     // Config file deletion also triggers reindex (weights reset to defaults)
@@ -127,5 +180,33 @@ export function startWatcher(indexer: Indexer, rootPath: string): void {
     indexer.removeFile(rel);
   });
 
+  // Root disappearance / fatal watcher errors (sverklo-c66.3). Previously
+  // unlinkDir/error were silent — callers mistook that for a healthy tree.
+  watcher.on("unlinkDir", (absolutePath: string) => {
+    if (stopped) return;
+    const rel = relForward(rootPath, absolutePath);
+    // Empty relative path ⇒ the watched root (or an equivalent) was removed.
+    if (rel === "" || absolutePath === rootPath) {
+      reportFailure("unlinkDir", absolutePath);
+    }
+  });
+  watcher.on("error", (err: unknown) => {
+    if (stopped) return;
+    const detail = err instanceof Error ? err.message : String(err);
+    reportFailure("error", detail);
+  });
+
   log("File watcher started");
+
+  return {
+    getFailure: () => failure,
+    async close(): Promise<void> {
+      if (stopped) return;
+      stopped = true;
+      for (const timer of pending.values()) clearTimeout(timer);
+      pending.clear();
+      await watcher.close();
+      await queueTail;
+    },
+  };
 }

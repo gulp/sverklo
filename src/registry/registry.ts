@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { join, basename, dirname } from "node:path";
 import { homedir } from "node:os";
+import { assertRegisterNameAllowed } from "./worktree.js";
 
 export interface RegistryEntry {
   path: string;
@@ -37,6 +38,12 @@ function saveRegistry(repos: Record<string, RegistryEntry>): void {
 
 export function registerRepo(name: string, path: string): void {
   const repos = getRegistry();
+  // Reject @ only for *new* names. Pre-existing registry entries that
+  // already contain '@' remain addressable as bare selectors (D1) and may
+  // still be refreshed via registerRepo.
+  if (!Object.prototype.hasOwnProperty.call(repos, name)) {
+    assertRegisterNameAllowed(name);
+  }
   repos[name] = {
     path,
     name,

@@ -136,4 +136,26 @@ describe("handleSearch — confidence footer", () => {
     const call = mockedHybrid.mock.calls[0][1];
     expect(call.tokenBudget).toBe(4000);
   });
+
+  it("surfaces partial retrieval instead of returning success-shaped output", async () => {
+    mockedHybrid.mockClear();
+    mockedHybrid.mockResolvedValueOnce({
+      results: [],
+      confidence: "high",
+      confidenceReason: null,
+      fallbackHint: null,
+      retrieval: {
+        candidates_seen: 1,
+        max_candidates: 1,
+        incomplete: true,
+        reason: "RETRIEVAL_BUDGET_EXCEEDED",
+        deadline_at_ms: Date.now() + 1000,
+      },
+    });
+
+    const out = await handleSearch({} as never, { query: "x", mode: "refs" });
+
+    expect(out).toContain("retrieval_incomplete");
+    expect(out).toContain("Results are not a complete corpus scan");
+  });
 });
