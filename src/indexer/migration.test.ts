@@ -92,12 +92,12 @@ describe("data-version migration", () => {
       db.exec("DELETE FROM symbol_refs");
       // Find the chunk id of the `run` function
       const runChunk = db
-        .prepare("SELECT id FROM chunks WHERE name = 'run'")
-        .get() as { id: number } | undefined;
+        .prepare("SELECT id, file_id FROM chunks WHERE name = 'run'")
+        .get() as { id: number; file_id: number } | undefined;
       if (runChunk) {
         db.prepare(
-          "INSERT INTO symbol_refs (source_chunk_id, target_name, line) VALUES (?, ?, ?)"
-        ).run(runChunk.id, "helper", 2);
+          "INSERT INTO symbol_refs (source_file_id, source_chunk_id, target_name, line) VALUES (?, ?, ?, ?)"
+        ).run(runChunk.file_id, runChunk.id, "helper", 2);
       }
       setDataVersion(db, 1);
       db.close();
