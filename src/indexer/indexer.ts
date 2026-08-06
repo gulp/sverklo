@@ -309,6 +309,7 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
   async index(): Promise<void> {
     if (this.indexing) return;
     this.indexing = true;
+    let indexTransactionOpen = false;
 
     // Cold-start vs refresh detection: cold start = no file records yet.
     // Computed before provider init so we don't count model download in duration.
@@ -391,12 +392,6 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
         );
       }
 
-      // Stamp the current fingerprint. Idempotent — no-op when stored
-      // already matches. Done here (not at the end of index()) so even
-      // the no-op "index is up to date" path leaves a stamped meta row
-      // for first-time + legacy-upgrade users.
-      setStoredFingerprint(this.db, currentFingerprint);
-
       // 1. Discover files
       const tDiscover = phaseStart();
       const ignoreFilter = createIgnoreFilter(this.config.rootPath);
@@ -413,6 +408,12 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
         return existing.last_modified !== f.lastModified;
       });
 
+      // Keep file deletion, chunk/reference replacement, embeddings, and the
+      // fingerprint stamp in one commit boundary. An embedding failure must
+      // not leave a plausible but incomplete graph behind.
+      this.db.exec("BEGIN");
+      indexTransactionOpen = true;
+
       // 3. Remove files that no longer exist
       const currentPaths = new Set(files.map((f) => f.relativePath));
       for (const existing of this.fileStore.getAll()) {
@@ -423,6 +424,9 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
       }
 
       if (toIndex.length === 0) {
+        setStoredFingerprint(this.db, currentFingerprint);
+        this.db.exec("COMMIT");
+        indexTransactionOpen = false;
         log("Index is up to date");
         this.indexing = false;
         // Emit a refresh event for the no-op case so we can see how often
@@ -439,8 +443,7 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
       const BATCH_SIZE = 32;
       const embeddingBatch: { chunkId: number; text: string }[] = [];
 
-      // Use a transaction for bulk inserts
-      transaction(this.db, () => {
+      {
         for (const file of toIndex) {
           try {
             const content = readFileSync(file.absolutePath, "utf-8");
@@ -501,7 +504,7 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
             this.progress.done++;
           }
         }
-      });
+      }
       phaseEnd("parse_chunk_insert", tParseInsert);
 
       // 5. Generate embeddings in batches
@@ -517,6 +520,10 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
         }
       }
       phaseEnd("embed", tEmbed);
+
+      setStoredFingerprint(this.db, currentFingerprint);
+      this.db.exec("COMMIT");
+      indexTransactionOpen = false;
 
       // 6. FTS sync is maintained by chunks_ai/chunks_ad/chunks_au
       // triggers on every chunk INSERT/UPDATE/DELETE (see database.ts:127-142).
@@ -588,17 +595,28 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
       } else {
         void track("index.refresh", { duration_ms: elapsed });
       }
+    } catch (err) {
+      if (indexTransactionOpen) {
+        try { this.db.exec("ROLLBACK"); } catch (rollbackErr) {
+          logError("index rollback failed", rollbackErr);
+        }
+      }
+      throw err;
     } finally {
       this.indexing = false;
     }
   }
 
   async reindexFile(relativePath: string, absolutePath: string, language: string): Promise<void> {
+    let transactionOpen = false;
     try {
       const content = readFileSync(absolutePath, "utf-8");
       const contentHash = createHash("sha256").update(content).digest("hex").slice(0, 16);
       const { statSync } = await import("node:fs");
       const stat = statSync(absolutePath);
+
+      this.db.exec("BEGIN");
+      transactionOpen = true;
 
       const fileId = this.fileStore.upsert(
         relativePath,
@@ -662,8 +680,16 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
           this.embeddingStore.insert(pending[i].chunkId, vectors[i]);
         }
       }
+      this.db.exec("COMMIT");
+      transactionOpen = false;
     } catch (err) {
+      if (transactionOpen) {
+        try { this.db.exec("ROLLBACK"); } catch (rollbackErr) {
+          logError(`reindex rollback failed for ${relativePath}`, rollbackErr);
+        }
+      }
       logError(`Failed to reindex ${relativePath}`, err);
+      throw err;
     }
   }
 

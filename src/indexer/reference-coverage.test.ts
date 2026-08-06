@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { extractUncoveredReferences } from "./reference-coverage.js";
 import { Indexer } from "./indexer.js";
 import { handleFindReferences } from "../server/tools/find-references.js";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -66,6 +66,17 @@ describe("uncovered graph references", () => {
       const rendered = await handleFindReferences(indexer, { symbol: "createWorkspaceLock" });
       expect(rendered).toContain("L238: createWorkspaceLock");
       expect(rendered).toContain("L240: createWorkspaceLock");
+
+      lines[239] = "const second = true;";
+      writeFileSync(sourcePath, `${lines.join("\n")}\n`);
+      const changedAt = new Date(Date.now() + 2000);
+      utimesSync(sourcePath, changedAt, changedAt);
+      (indexer as unknown as { embeddingProvider: typeof fakeProvider }).embeddingProvider = {
+        ...fakeProvider,
+        embed: async () => { throw new Error("forced embedding failure"); },
+      };
+      await expect(indexer.index()).rejects.toThrow("forced embedding failure");
+      expect(indexer.symbolRefStore.getImpact("createWorkspaceLock", 10).map((ref) => ref.ref_line)).toEqual([238, 240]);
     } finally {
       indexer.close();
       rmSync(root, { recursive: true, force: true });
