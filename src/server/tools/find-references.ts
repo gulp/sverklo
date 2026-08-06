@@ -142,6 +142,24 @@ export async function handleFindReferences(
     }
   }
 
+  // FTS cannot see source lines that are intentionally outside retrieval
+  // chunks. Merge graph-owned references so file-range callers are visible;
+  // chunk-backed rows are deduplicated against the line-oriented FTS result.
+  const graphRefs = exact
+    ? indexer.symbolRefStore.getImpact(symbol, FTS_CANDIDATE_LIMIT)
+    : indexer.symbolRefStore.getImpactContaining(symbol, FTS_CANDIDATE_LIMIT);
+  for (const ref of graphRefs) {
+    const refs = byFile.get(ref.file_path) || [];
+    const line = ref.ref_line ?? ref.start_line;
+    if (!refs.some((existing) => existing.line === line)) {
+      const context = ref.chunk_type === "file-range"
+        ? `${symbol} [file-range]`
+        : symbol;
+      refs.push({ line, context, type: ref.chunk_type });
+      byFile.set(ref.file_path, refs);
+    }
+  }
+
   // Format output
   const parts: string[] = [];
   let remaining = tokenBudget;

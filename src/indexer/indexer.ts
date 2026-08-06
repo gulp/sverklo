@@ -22,10 +22,20 @@ import { EvidenceStore } from "../storage/evidence-store.js";
 import { ConceptStore } from "../storage/concept-store.js";
 import { HandleStore } from "../storage/handle-store.js";
 import { PatternStore } from "../storage/pattern-store.js";
+import { ResourceError } from "../utils/resource-errors.js";
+import {
+  acquireIndexWriteLock,
+  type IndexLockMode,
+  type IndexWriteLockHandle,
+} from "../storage/index-write-lock.js";
 import { MemoryJournal } from "../memory/journal.js";
 import { getGitState } from "../memory/git-state.js";
 import { discoverFiles } from "./file-discovery.js";
 import { parseFile } from "./parser.js";
+import {
+  collectReferencesForFile,
+  insertCollectedReferences,
+} from "./reference-indexing.js";
 import { describeChunk } from "./describer.js";
 import { embed as legacyEmbed, initEmbedder } from "./embedder.js";
 import {
@@ -33,6 +43,21 @@ import {
   fingerprintOf,
   type EmbeddingProvider,
 } from "./embedding-providers.js";
+import {
+  getSharedProviderLeasePool,
+  type ProviderLease,
+} from "./provider-lease.js";
+import {
+  INDEX_EMBED_FLUSH_BATCH,
+  flushEmbeddingWork,
+  type PendingEmbedding,
+} from "./index-buffers.js";
+import {
+  FILE_SAVEPOINT,
+  indexTransactionFailed,
+  rollbackFileSavepoint,
+  rollbackOpenTransaction,
+} from "./index-transaction.js";
 import { buildGraph } from "./graph-builder.js";
 import { buildDocLinks } from "./doc-linker.js";
 import { extractReferences } from "./symbol-extractor.js";
@@ -40,6 +65,10 @@ import { createIgnoreFilter } from "../utils/ignore.js";
 import { estimateTokens } from "../utils/tokens.js";
 import { log, logError, logSummary, logTiming } from "../utils/logger.js";
 import { loadSverkloConfig, type SverkloConfig } from "../utils/config-file.js";
+import {
+  loadResourceConfig,
+  type ResourceConfig,
+} from "../utils/resource-config.js";
 import { track } from "../telemetry/index.js";
 import type { ProjectConfig, ImportRef, IndexStatus } from "../types/index.js";
 import type { IndexFiles } from "./index-files.js";
@@ -47,6 +76,23 @@ import type { IndexCode } from "./index-code.js";
 import type { IndexGraph } from "./index-graph.js";
 import type { IndexMemory } from "./index-memory.js";
 import type { IndexAdmin } from "./index-admin.js";
+
+export interface IndexerOptions {
+  /**
+   * Exclusive index lock mode. MCP/HTTP owner uses `"owner"` (fail-fast,
+   * holder label `sverklo-owner.service`). CLI offline writers use the
+   * default `"offline"` (bounded wait). See `sverklo-ute`.
+   */
+  lockMode?: IndexLockMode;
+  /** Override lock wait ceiling in milliseconds. */
+  lockTimeoutMs?: number;
+  /**
+   * Skip the exclusive write lock (tests that open the same db via
+   * `createDatabase` alone, or intentional read-only probes). Prefer
+   * leaving this unset in production paths.
+   */
+  skipWriteLock?: boolean;
+}
 
 export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, IndexAdmin {
   private db: Database;
@@ -63,6 +109,7 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
   public handleStore: HandleStore;
   public patternStore: PatternStore;
   public memoryJournal: MemoryJournal;
+  private writeLock: IndexWriteLockHandle | null = null;
 
   // Issue #9 wiring (caught during dogfood session, 2026-04-08):
   // The pluggable provider factory existed but the indexer was still
@@ -70,7 +117,10 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
   // had no effect. We lazily select a provider on the first index() call,
   // then use it everywhere via the public embed() method below.
   private embeddingProvider: EmbeddingProvider | null = null;
+  /** Lease from the shared provider pool (sverklo-1ht.3.3); released on close(). */
+  private providerLease: ProviderLease | null = null;
   public sverkloConfig: SverkloConfig | null = null;
+  private resourceConfig: ResourceConfig | null = null;
   private indexing = false;
   private progress = { done: 0, total: 0 };
   private lastIndexedTime: number | null = null;
@@ -86,33 +136,59 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
   } | null = null;
   private static readonly FRESHNESS_CACHE_MS = 2000;
 
-  constructor(private config: ProjectConfig) {
-    this.db = createDatabase(config.dbPath);
-    this.fileStore = new FileStore(this.db);
-    this.chunkStore = new ChunkStore(this.db);
-    this.embeddingStore = new EmbeddingStore(this.db);
-    this.graphStore = new GraphStore(this.db);
-    this.memoryStore = new MemoryStore(this.db);
-    this.memoryEmbeddingStore = new MemoryEmbeddingStore(this.db);
-    this.symbolRefStore = new SymbolRefStore(this.db);
-    this.docEdgeStore = new DocEdgeStore(this.db);
-    this.evidenceStore = new EvidenceStore(this.db);
-    // Purge stale evidence rows on startup (cheap; bounded by LRU cap).
-    try { this.evidenceStore.purge(); } catch { /* pre-v4 db without evidence table */ }
-    this.conceptStore = new ConceptStore(this.db);
-    this.handleStore = new HandleStore(this.db);
-    try { this.handleStore.purgeExpired(); } catch { /* pre-v6 db without context_handles */ }
-    this.patternStore = new PatternStore(this.db);
-    this.memoryJournal = new MemoryJournal(config.rootPath);
+  constructor(
+    private config: ProjectConfig,
+    options: IndexerOptions = {},
+  ) {
+    if (!options.skipWriteLock) {
+      const envMode = process.env.SVERKLO_INDEX_LOCK_MODE;
+      const lockMode: IndexLockMode =
+        options.lockMode ??
+        (envMode === "owner" || envMode === "offline" ? envMode : "offline");
+      this.writeLock = acquireIndexWriteLock(config.dbPath, {
+        mode: lockMode,
+        timeoutMs: options.lockTimeoutMs,
+      });
+    }
 
-    // Load .sverklo.yaml config if present
-    this.sverkloConfig = loadSverkloConfig(config.rootPath);
+    try {
+      this.db = createDatabase(config.dbPath);
+      this.fileStore = new FileStore(this.db);
+      this.chunkStore = new ChunkStore(this.db);
+      this.embeddingStore = new EmbeddingStore(this.db);
+      this.graphStore = new GraphStore(this.db);
+      this.memoryStore = new MemoryStore(this.db);
+      this.memoryEmbeddingStore = new MemoryEmbeddingStore(this.db);
+      this.symbolRefStore = new SymbolRefStore(this.db);
+      this.docEdgeStore = new DocEdgeStore(this.db);
+      this.evidenceStore = new EvidenceStore(this.db);
+      // Purge stale evidence rows on startup (cheap; bounded by LRU cap).
+      try { this.evidenceStore.purge(); } catch { /* pre-v4 db without evidence table */ }
+      this.conceptStore = new ConceptStore(this.db);
+      this.handleStore = new HandleStore(this.db);
+      try { this.handleStore.purgeExpired(); } catch { /* pre-v6 db without context_handles */ }
+      this.patternStore = new PatternStore(this.db);
+      this.memoryJournal = new MemoryJournal(config.rootPath);
 
-    // Run any outstanding data migrations before any query code touches
-    // the stores. Migrations are surgical — they operate on the existing
-    // data and never require a full reindex — so the user sees zero
-    // downtime on upgrade.
-    this.runDataMigrations();
+      // Load .sverklo.yaml config if present
+      this.sverkloConfig = loadSverkloConfig(config.rootPath);
+
+      // Run any outstanding data migrations before any query code touches
+      // the stores. Migrations are surgical — they operate on the existing
+      // data and never require a full reindex — so the user sees zero
+      // downtime on upgrade.
+      this.runDataMigrations();
+    } catch (err) {
+      // Construction failed after the exclusive lock was taken — release so
+      // the next process is not blocked by a dead holder's lock file.
+      try {
+        this.writeLock?.release();
+      } catch {
+        /* ignore */
+      }
+      this.writeLock = null;
+      throw err;
+    }
   }
 
   /**
@@ -149,8 +225,8 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
 
       // Pull chunks one at a time to keep memory bounded on huge repos.
       const rows = this.db
-        .prepare("SELECT id, name, start_line, content FROM chunks")
-        .all() as { id: number; name: string | null; start_line: number; content: string }[];
+        .prepare("SELECT id, file_id, name, start_line, content FROM chunks")
+        .all() as { id: number; file_id: number; name: string | null; start_line: number; content: string }[];
 
       let totalRefs = 0;
       transaction(this.db, () => {
@@ -158,6 +234,7 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
           const refs = extractReferences(row.content, row.name);
           for (const ref of refs) {
             this.symbolRefStore.insert(
+              row.file_id,
               row.id,
               ref.name,
               row.start_line + ref.line
@@ -244,6 +321,43 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
   private __embedCache = new Map<string, Float32Array>();
   private static __embedCacheMax = 64;
 
+  private getResourceConfig(): ResourceConfig {
+    if (!this.resourceConfig) {
+      this.resourceConfig = loadResourceConfig();
+    }
+    return this.resourceConfig;
+  }
+
+  private indexBufferLimits(): { maxItems: number; maxBytes: number } {
+    const cfg = this.getResourceConfig();
+    return {
+      maxItems: cfg.embedMaxItems,
+      maxBytes: cfg.embedMaxBytes,
+    };
+  }
+
+  /** Max pending embedding texts before a durable flush. */
+  private embeddingFlushThreshold(): number {
+    return Math.min(INDEX_EMBED_FLUSH_BATCH, this.indexBufferLimits().maxItems);
+  }
+
+  /**
+   * Flush pending embedding texts in bounded sub-batches and clear the array.
+   * Used by both full index and reindexFile so working-set size stays capped.
+   */
+  private async flushPendingEmbeddings(
+    pending: PendingEmbedding[],
+  ): Promise<void> {
+    if (pending.length === 0) return;
+    const limits = this.indexBufferLimits();
+    await flushEmbeddingWork(pending, {
+      embed: (texts) => this.embed(texts),
+      embeddingStore: this.embeddingStore,
+      limits,
+      batchSize: Math.min(INDEX_EMBED_FLUSH_BATCH, limits.maxItems),
+    });
+  }
+
   async embed(texts: string[]): Promise<Float32Array[]> {
     // Fast path: only the single-text query path is cacheable. Multi-
     // text batches are index-time bulk work and would just thrash the
@@ -307,8 +421,10 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
   async index(): Promise<void> {
     if (this.indexing) return;
     this.indexing = true;
+    let indexTransactionOpen = false;
+    let pendingIndexError: unknown;
 
-    // Cold-start vs refresh detection: cold start = no file records yet.
+    // Cold-start vs refresh detection: no file records yet.
     // Computed before provider init so we don't count model download in duration.
     const __isColdStart = this.fileStore.count() === 0;
 
@@ -342,10 +458,13 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
       // a silent no-op. Users configuring Ollama / a custom ONNX model
       // through the YAML got the bundled 384-dim MiniLM and didn't know.
       if (!this.embeddingProvider) {
-        this.embeddingProvider = await createEmbeddingProvider(
-          process.env,
-          this.sverkloConfig,
+        // Share compatible provider sessions across indexers (sverklo-1ht.3.3).
+        // Incompatible fingerprints never substitute silently; capacity errors
+        // surface as POOL_CAPACITY / INDEXER_CLOSING.
+        this.providerLease = await getSharedProviderLeasePool().acquire(() =>
+          createEmbeddingProvider(process.env, this.sverkloConfig)
         );
+        this.embeddingProvider = this.providerLease.provider;
       }
       phaseEnd("provider_init", tProviderInit);
 
@@ -389,12 +508,6 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
         );
       }
 
-      // Stamp the current fingerprint. Idempotent — no-op when stored
-      // already matches. Done here (not at the end of index()) so even
-      // the no-op "index is up to date" path leaves a stamped meta row
-      // for first-time + legacy-upgrade users.
-      setStoredFingerprint(this.db, currentFingerprint);
-
       // 1. Discover files
       const tDiscover = phaseStart();
       const ignoreFilter = createIgnoreFilter(this.config.rootPath);
@@ -411,6 +524,13 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
         return existing.last_modified !== f.lastModified;
       });
 
+      // Keep file deletion, chunk replacement, embeddings, references, and
+      // the fingerprint stamp in one commit boundary. In particular, a
+      // failed embed must not leave a missing-on-disk file removed from the
+      // index while the caller is told indexing failed.
+      this.db.exec("BEGIN");
+      indexTransactionOpen = true;
+
       // 3. Remove files that no longer exist
       const currentPaths = new Set(files.map((f) => f.relativePath));
       for (const existing of this.fileStore.getAll()) {
@@ -421,6 +541,9 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
       }
 
       if (toIndex.length === 0) {
+        setStoredFingerprint(this.db, currentFingerprint);
+        this.db.exec("COMMIT");
+        indexTransactionOpen = false;
         log("Index is up to date");
         this.indexing = false;
         // Emit a refresh event for the no-op case so we can see how often
@@ -431,94 +554,132 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
 
       log(`Indexing ${toIndex.length} files (${files.length - toIndex.length} cached)`);
 
-      // 4. Parse, chunk, describe, embed
+      // 4. Parse, chunk, describe, embed — flush embeddings/refs per file so
+      // working buffers stay bounded (sverklo-1ht.6.1). Never retain all
+      // changed-chunk texts across the full index run.
       const tParseInsert = phaseStart();
       const fileImports = new Map<string, ImportRef[]>();
-      const BATCH_SIZE = 32;
-      const embeddingBatch: { chunkId: number; text: string }[] = [];
+      const failedFiles: Array<{ path: string; errorCode: string }> = [];
+      let embeddedChunks = 0;
 
-      // Use a transaction for bulk inserts
-      transaction(this.db, () => {
-        for (const file of toIndex) {
-          try {
-            const content = readFileSync(file.absolutePath, "utf-8");
-            const contentHash = createHash("sha256").update(content).digest("hex").slice(0, 16);
+      // Keep replacement chunks and references atomic with embedding. If an
+      // embedder fails, the previous file-owned graph remains intact.
+      for (const file of toIndex) {
+        this.db.exec(`SAVEPOINT ${FILE_SAVEPOINT}`);
+        const pendingEmbeddings: PendingEmbedding[] = [];
+        let flushedEmbeddings = false;
+        try {
+          const content = readFileSync(file.absolutePath, "utf-8");
+          const contentHash = createHash("sha256").update(content).digest("hex").slice(0, 16);
 
-            // Upsert file record
-            const fileId = this.fileStore.upsert(
+          // Upsert file record
+          const fileId = this.fileStore.upsert(
+            file.relativePath,
+            file.language,
+            contentHash,
+            file.lastModified,
+            file.sizeBytes
+          );
+
+          // Clear old chunks for this file
+          this.symbolRefStore.deleteByFile(fileId);
+          this.chunkStore.deleteByFile(fileId);
+
+          // Parse
+          const result = parseFile(content, file.language);
+
+          // Store chunks; flush embeddings in bounded batches mid-file.
+          const indexedChunks: { chunkId: number; chunk: typeof result.chunks[number] }[] = [];
+          for (const chunk of result.chunks) {
+            const description = describeChunk(
+              chunk,
               file.relativePath,
-              file.language,
-              contentHash,
-              file.lastModified,
-              file.sizeBytes
+              file.language
+            );
+            const tokenCount = estimateTokens(chunk.content);
+
+            const chunkId = this.chunkStore.insert(
+              fileId,
+              chunk.type,
+              chunk.name,
+              chunk.signature,
+              chunk.startLine,
+              chunk.endLine,
+              chunk.content,
+              description,
+              tokenCount
             );
 
-            // Clear old chunks for this file
-            this.chunkStore.deleteByFile(fileId);
+            indexedChunks.push({ chunkId, chunk });
 
-            // Parse
-            const result = parseFile(content, file.language);
-            fileImports.set(file.relativePath, result.imports);
+            const embText = description + "\n" + chunk.content.slice(0, 512);
+            pendingEmbeddings.push({
+              chunkId,
+              text: embText,
+              fileId,
+              contentHash,
+            });
 
-            // Store chunks
-            for (const chunk of result.chunks) {
-              const description = describeChunk(
-                chunk,
-                file.relativePath,
-                file.language
-              );
-              const tokenCount = estimateTokens(chunk.content);
-
-              const chunkId = this.chunkStore.insert(
-                fileId,
-                chunk.type,
-                chunk.name,
-                chunk.signature,
-                chunk.startLine,
-                chunk.endLine,
-                chunk.content,
-                description,
-                tokenCount
-              );
-
-              // Extract symbol references (calls + constructors) for impact analysis
-              const refs = extractReferences(chunk.content, chunk.name);
-              for (const ref of refs) {
-                this.symbolRefStore.insert(
-                  chunkId,
-                  ref.name,
-                  chunk.startLine + ref.line
-                );
-              }
-
-              // Queue for embedding
-              const embText =
-                description + "\n" + chunk.content.slice(0, 512);
-              embeddingBatch.push({ chunkId, text: embText });
+            if (pendingEmbeddings.length >= this.embeddingFlushThreshold()) {
+              const before = pendingEmbeddings.length;
+              flushedEmbeddings = true;
+              await this.flushPendingEmbeddings(pendingEmbeddings);
+              embeddedChunks += before;
             }
-
-            this.progress.done++;
-          } catch (err) {
-            logError(`Failed to index ${file.relativePath}`, err);
-            this.progress.done++;
           }
-        }
-      });
-      phaseEnd("parse_chunk_insert", tParseInsert);
+          const references = collectReferencesForFile(content, indexedChunks);
 
-      // 5. Generate embeddings in batches
-      const tEmbed = phaseStart();
-      log(`Generating embeddings for ${embeddingBatch.length} chunks...`);
-      for (let i = 0; i < embeddingBatch.length; i += BATCH_SIZE) {
-        const batch = embeddingBatch.slice(i, i + BATCH_SIZE);
-        const texts = batch.map((b) => b.text);
-        const vectors = await this.embed(texts);
+          // Flush remainder for this file, then durable-insert references.
+          const remaining = pendingEmbeddings.length;
+          if (remaining > 0) {
+            flushedEmbeddings = true;
+            await this.flushPendingEmbeddings(pendingEmbeddings);
+            embeddedChunks += remaining;
+          }
+          insertCollectedReferences(this.symbolRefStore, fileId, references);
 
-        for (let j = 0; j < batch.length; j++) {
-          this.embeddingStore.insert(batch[j].chunkId, vectors[j]);
+          this.db.exec(`RELEASE SAVEPOINT ${FILE_SAVEPOINT}`);
+          fileImports.set(file.relativePath, result.imports);
+
+          this.progress.done++;
+        } catch (err) {
+          rollbackFileSavepoint(this.db, {
+            operation: "index",
+            originalError: err,
+          });
+          // Parse/IO failures are per-file soft errors. Once embedding (or a
+          // working-buffer budget check) has run, abort the whole transaction
+          // with the original error — same contract as the pre-6.1 embed phase.
+          if (flushedEmbeddings || err instanceof ResourceError) {
+            throw err;
+          }
+          logError(`Failed to index ${file.relativePath}`, err);
+          failedFiles.push({
+            path: file.relativePath,
+            errorCode: err instanceof Error ? err.name : "UNKNOWN",
+          });
+          this.progress.done++;
         }
       }
+      phaseEnd("parse_chunk_insert", tParseInsert);
+
+      if (failedFiles.length > 0) {
+        throw new ResourceError("INDEX_TRANSACTION_FAILED", {
+          operation: "index",
+          message: `Indexing failed for ${failedFiles.length} file(s); no partial index was committed`,
+          details: { failed_files: failedFiles },
+        });
+      }
+
+      log(`Generated embeddings for ${embeddedChunks} chunks (bounded flushes)`);
+      // Embed phase is interleaved with parse/insert above; keep a zero-cost
+      // timing bucket so phase summaries stay comparable across versions.
+      const tEmbed = phaseStart();
       phaseEnd("embed", tEmbed);
+
+      setStoredFingerprint(this.db, currentFingerprint);
+      this.db.exec("COMMIT");
+      indexTransactionOpen = false;
 
       // 6. FTS sync is maintained by chunks_ai/chunks_ad/chunks_au
       // triggers on every chunk INSERT/UPDATE/DELETE (see database.ts:127-142).
@@ -590,17 +751,30 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
       } else {
         void track("index.refresh", { duration_ms: elapsed });
       }
+    } catch (err) {
+      pendingIndexError = err;
+      throw err;
     } finally {
+      if (indexTransactionOpen) {
+        rollbackOpenTransaction(this.db, {
+          operation: "index",
+          originalError: pendingIndexError,
+        });
+      }
       this.indexing = false;
     }
   }
 
   async reindexFile(relativePath: string, absolutePath: string, language: string): Promise<void> {
+    let transactionOpen = false;
     try {
       const content = readFileSync(absolutePath, "utf-8");
       const contentHash = createHash("sha256").update(content).digest("hex").slice(0, 16);
       const { statSync } = await import("node:fs");
       const stat = statSync(absolutePath);
+
+      this.db.exec("BEGIN");
+      transactionOpen = true;
 
       const fileId = this.fileStore.upsert(
         relativePath,
@@ -611,6 +785,7 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
       );
 
       this.chunkStore.deleteByFile(fileId);
+      this.symbolRefStore.deleteByFile(fileId);
 
       const result = parseFile(content, language);
 
@@ -620,12 +795,9 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
       fileImports.set(relativePath, result.imports);
       buildGraph(fileImports, this.fileStore, this.graphStore, this.config.rootPath);
 
-      // Two-pass to batch the embedding call. Per-chunk `embed([text])`
-      // pays full ONNX session overhead per invocation; on a file with 30+
-      // symbols that's 30+ separate runs vs one. The full-index path
-      // (index() above) already does this; reindexFile was the laggard.
-      // Surfaced by the Performance Benchmarker dogfood pass 2026-05-13.
-      const pending: Array<{ chunkId: number; text: string }> = [];
+      // Bounded embedding flushes (same path as full index — sverklo-1ht.6.1).
+      const pending: PendingEmbedding[] = [];
+      const indexedChunks: { chunkId: number; chunk: typeof result.chunks[number] }[] = [];
       for (const chunk of result.chunks) {
         const description = describeChunk(chunk, relativePath, language);
         const tokenCount = estimateTokens(chunk.content);
@@ -641,33 +813,45 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
           tokenCount
         );
 
-        // Extract symbol references for impact analysis
-        const refs = extractReferences(chunk.content, chunk.name);
-        for (const ref of refs) {
-          this.symbolRefStore.insert(
-            chunkId,
-            ref.name,
-            chunk.startLine + ref.line
-          );
-        }
+        indexedChunks.push({ chunkId, chunk });
 
         pending.push({
           chunkId,
           text: description + "\n" + chunk.content.slice(0, 512),
+          fileId,
+          contentHash,
         });
-      }
-
-      // Single batched embed call. The embedding provider handles its own
-      // internal batching (BATCH=16 in embedder.ts) — passing the whole
-      // file's chunks lets it run in one ONNX session call when N ≤ BATCH.
-      if (pending.length > 0) {
-        const vectors = await this.embed(pending.map((p) => p.text));
-        for (let i = 0; i < pending.length; i++) {
-          this.embeddingStore.insert(pending[i].chunkId, vectors[i]);
+        if (pending.length >= this.embeddingFlushThreshold()) {
+          await this.flushPendingEmbeddings(pending);
         }
       }
+      const references = collectReferencesForFile(content, indexedChunks);
+      await this.flushPendingEmbeddings(pending);
+      insertCollectedReferences(this.symbolRefStore, fileId, references);
+      this.db.exec("COMMIT");
+      transactionOpen = false;
     } catch (err) {
+      if (transactionOpen) {
+        rollbackOpenTransaction(this.db, {
+          operation: "reindex_file",
+          originalError: err,
+        });
+      }
       logError(`Failed to reindex ${relativePath}`, err);
+      if (err instanceof ResourceError && err.code === "INDEX_TRANSACTION_FAILED") {
+        throw err;
+      }
+      throw indexTransactionFailed(
+        "reindex_file",
+        `Reindex failed for ${relativePath}`,
+        err,
+        {
+          failed_files: [{
+            path: relativePath,
+            errorCode: err instanceof Error ? err.name : "UNKNOWN",
+          }],
+        },
+      );
     }
   }
 
@@ -795,7 +979,14 @@ export class Indexer implements IndexFiles, IndexCode, IndexGraph, IndexMemory, 
   }
 
   close(): void {
-    this.db.close();
+    try {
+      this.db.close();
+    } finally {
+      this.providerLease?.release();
+      this.providerLease = null;
+      this.writeLock?.release();
+      this.writeLock = null;
+    }
   }
 
   /**

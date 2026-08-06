@@ -27,7 +27,7 @@ Total DB size scales roughly linearly at ~15 KB per source file on mixed-languag
 | `meta`           | Schema version, project metadata, last-full-index timestamp            |
 | `files`          | One row per source file: path, lang, mtime, sha, line count, file rank |
 | `symbols`        | Parsed symbols (functions, classes, types, methods) with spans         |
-| `symbol_refs`    | Edges in the call/reference graph: caller symbol → target name         |
+| `symbol_refs`    | Call/reference edges owned by a source file; optional chunk provenance and absolute line |
 | `chunks`         | Parsed code chunks sized for the embedding model                       |
 | `embeddings`     | Dense vectors for each chunk (384-dim float32)                         |
 | `fts_chunks`     | SQLite FTS5 virtual table for BM25 over chunk text                     |
@@ -75,7 +75,9 @@ PageRank is computed over the file-level dependency graph: file A → file B edg
 
 ## Symbol Graph and Impact Analysis
 
-`impact` and `refs` walk the symbol-level graph built from `symbol_refs`. Edges are directional: caller → called. We resolve references lazily — at indexing time we store target _names_, and at query time we join against `symbols` to find matching definitions. This lazy resolution means:
+`impact` and `refs` walk the symbol-level graph built from `symbol_refs`. Edges are directional: caller → called. Every edge has a `source_file_id` and absolute source line. Chunk-backed edges also carry `source_chunk_id`; edges extracted from source ranges outside retrieval chunks use `source_chunk_id = NULL` and are reported as `chunk_type: "file-range"`. These file-range edges preserve graph coverage without creating artificial embedding chunks. Retrieval/embedding coverage and graph-reference coverage are therefore independent measurements.
+
+We resolve references lazily — at indexing time we store target _names_, and at query time we join against definitions to find matching symbols. This lazy resolution means:
 
 - We don't blow up on polymorphism or duck typing (both common in TS, Python, Ruby)
 - We trade some false positives (same-name symbols in different files) for correctness on real-world code
@@ -112,7 +114,7 @@ Sverklo opens the database in WAL mode with `synchronous=NORMAL`. This gives us:
 - Writers never block readers
 - A crash during a write cannot corrupt the database — the worst case is a rollback of the in-flight transaction
 
-Only one sverklo process per project directory should be writing at a time. The MCP server enforces this with a lockfile at `~/.sverklo/<project-hash>/index.lock`. A second invocation on the same project fails fast with a clear error instead of silently corrupting the index.
+Only one sverklo process per project directory should be writing at a time. Every `Indexer` that opens a project `index.db` acquires an exclusive lockfile at `~/.sverklo/<name>-<hash>/index.lock` before opening SQLite. The long-lived MCP/HTTP owner uses lock mode `owner` (holder label `sverklo-owner.service`, fail-fast). Offline CLI writers (`reindex`, `wiki`, `concept-index`, and any other path that constructs an `Indexer`) use mode `offline` with a bounded wait (default 10s). Exhausting the wait fails with an error that names `sverklo-owner.service` rather than a raw `SQLITE_BUSY`. As defence in depth, `createDatabase` also sets `PRAGMA busy_timeout = 5000`.
 
 ## On-Disk Layout (real numbers)
 

@@ -5,6 +5,10 @@
 // toolchains), and remove the platform-specific binary downloads.
 // Same sync API, similar performance.
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import {
+  loadResourceConfig,
+} from "../utils/resource-config.js";
+import { setResourceRuntimeSnapshot } from "../telemetry/resource-diagnostics.js";
 
 // Type re-exports so the rest of the codebase imports from a single
 // place. Previously every store imported `type Database from
@@ -71,7 +75,9 @@ export type Statement = StatementSync;
 //       `UPDATE files SET last_modified = 0` so toIndex sees every
 //       file as stale and the graph actually rebuilds. v9 is treated
 //       as a no-op stepping stone.
-export const CURRENT_DATA_VERSION = 10;
+//   11 — Symbol references are owned by files and may optionally point at a
+//       retrieval chunk, allowing graph extraction from uncovered ranges.
+export const CURRENT_DATA_VERSION = 11;
 
 const SCHEMA = `
 -- Indexed files
@@ -115,15 +121,16 @@ CREATE TABLE IF NOT EXISTS dependencies (
   UNIQUE(source_file_id, target_file_id)
 );
 
--- Symbol-level reference graph (function/class call relationships)
--- Each row is "source_chunk references target_name" — resolution to a target
--- chunk is done lazily via name matching since we don't have a type-resolver.
+-- Symbol-level reference graph (function/class call relationships).
+-- Each row belongs to a source file and may optionally point at the
+-- retrieval chunk that supplied it. Resolution to a target chunk is done
+-- lazily via name matching since we don't have a type-resolver.
 CREATE TABLE IF NOT EXISTS symbol_refs (
   id INTEGER PRIMARY KEY,
-  source_chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+  source_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  source_chunk_id INTEGER REFERENCES chunks(id) ON DELETE CASCADE,
   target_name TEXT NOT NULL,
-  line INTEGER,
-  UNIQUE(source_chunk_id, target_name, line)
+  line INTEGER
 );
 
 -- Full-text search
@@ -354,27 +361,177 @@ const MIGRATIONS = [
   "CREATE INDEX IF NOT EXISTS idx_docmentions_edge_kind ON doc_mentions(edge_kind)",
 ];
 
-export function createDatabase(dbPath: string): Database {
-  const db = new DatabaseSync(dbPath);
+function hasColumn(db: Database, table: string, column: string): boolean {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  return columns.some((entry) => entry.name === column);
+}
 
+/** Upgrade the pre-v11 chunk-only symbol_refs table without losing rows. */
+function migrateSymbolRefsSchema(db: Database): void {
+  if (hasColumn(db, "symbol_refs", "source_file_id")) {
+    ensureSymbolRefIndexes(db);
+    return;
+  }
+
+  db.exec("BEGIN");
+  try {
+    // These indexes belong to the legacy table and retain their names when
+    // SQLite renames that table; remove them before creating replacements.
+    db.exec("DROP INDEX IF EXISTS idx_symrefs_source");
+    db.exec("DROP INDEX IF EXISTS idx_symrefs_target");
+    db.exec("ALTER TABLE symbol_refs RENAME TO symbol_refs_legacy");
+    db.exec(`
+      CREATE TABLE symbol_refs (
+        id INTEGER PRIMARY KEY,
+        source_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        source_chunk_id INTEGER REFERENCES chunks(id) ON DELETE CASCADE,
+        target_name TEXT NOT NULL,
+        line INTEGER
+      )
+    `);
+    db.exec(`
+      INSERT INTO symbol_refs (id, source_file_id, source_chunk_id, target_name, line)
+      SELECT legacy.id, chunks.file_id, legacy.source_chunk_id,
+             legacy.target_name, legacy.line
+      FROM symbol_refs_legacy AS legacy
+      JOIN chunks ON chunks.id = legacy.source_chunk_id
+    `);
+    const legacyCount = (db.prepare("SELECT COUNT(*) AS c FROM symbol_refs_legacy").get() as { c: number }).c;
+    const migratedCount = (db.prepare("SELECT COUNT(*) AS c FROM symbol_refs").get() as { c: number }).c;
+    if (legacyCount !== migratedCount) {
+      throw new Error(
+        `symbol_refs migration would lose rows (${legacyCount} legacy, ${migratedCount} migrated)`,
+      );
+    }
+    db.exec("DROP TABLE symbol_refs_legacy");
+    db.exec("CREATE INDEX idx_symrefs_source ON symbol_refs(source_chunk_id)");
+    ensureSymbolRefIndexes(db);
+    db.exec("COMMIT");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // Preserve the original migration error.
+    }
+    throw error;
+  }
+}
+
+function ensureSymbolRefIndexes(db: Database): void {
+  db.exec("CREATE INDEX IF NOT EXISTS idx_symrefs_file ON symbol_refs(source_file_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_symrefs_target ON symbol_refs(target_name)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_symrefs_file_target ON symbol_refs(source_file_id, target_name)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_symrefs_chunk_target ON symbol_refs(source_chunk_id, target_name)");
+  // Preserve SQLite's legacy NULL semantics: two references with an unknown
+  // line/chunk are distinct rows, just as they were under the v10 schema.
+  // COALESCE here would turn valid duplicate-NULL rows into a migration
+  // failure and would make reopening an old database lossy.
+  db.exec("DROP INDEX IF EXISTS idx_symrefs_unique");
+  db.exec(
+    "CREATE UNIQUE INDEX idx_symrefs_unique ON symbol_refs(source_file_id, source_chunk_id, target_name, line)",
+  );
+}
+
+export function isAlreadyAppliedMigration(error: unknown): boolean {
+  return error instanceof Error &&
+    /duplicate column name|already exists/i.test(error.message);
+}
+
+export interface CreateDatabaseOptions {
+  /**
+   * SQLite page cache size in MiB for this connection. Defaults to
+   * `SVERKLO_SQLITE_CACHE_MB` (validated resource config, default 16).
+   * This is per-connection, not process-wide.
+   */
+  cacheMb?: number;
+}
+
+/**
+ * Build the PRAGMA that sets a negative cache_size (KiB units).
+ * SQLite: negative N means |N| kibibytes of cache.
+ */
+export function sqliteCacheSizePragma(cacheMb: number): string {
+  if (!Number.isFinite(cacheMb) || cacheMb <= 0) {
+    throw new RangeError(`cacheMb must be a positive finite number, got ${cacheMb}`);
+  }
+  const kib = Math.max(1, Math.round(cacheMb * 1024));
+  return `PRAGMA cache_size = -${kib}`;
+}
+
+function resolveSqliteCacheMb(override?: number): number {
+  if (override !== undefined) {
+    if (!Number.isFinite(override) || override <= 0) {
+      throw new RangeError(
+        `SQLite cache size must be a finite positive number, got ${String(override)}`
+      );
+    }
+    return override;
+  }
+  return loadResourceConfig().sqliteCacheMb;
+}
+
+/**
+ * Read back the effective cache size in MiB from an open connection.
+ * Negative pragma values are KiB; positive values are pages.
+ */
+export function readSqliteCacheMb(db: Database): number {
+  const sizeRow = db.prepare("PRAGMA cache_size").get() as
+    | { cache_size: number }
+    | undefined;
+  const cacheSize = sizeRow?.cache_size ?? 0;
+  if (cacheSize < 0) {
+    return Math.abs(cacheSize) / 1024;
+  }
+  const pageRow = db.prepare("PRAGMA page_size").get() as
+    | { page_size: number }
+    | undefined;
+  const pageSize = pageRow?.page_size ?? 4096;
+  return (cacheSize * pageSize) / (1024 * 1024);
+}
+
+export function createDatabase(
+  dbPath: string,
+  options: CreateDatabaseOptions = {}
+): Database {
+  // Cache is per SQLite *connection* (not process-wide). Each createDatabase
+  // call applies SVERKLO_SQLITE_CACHE_MB independently. Default 16 MiB
+  // (sverklo-1ht.7.1); negative PRAGMA units are kibibytes.
+  const cacheMb = resolveSqliteCacheMb(options.cacheMb);
+  // Resolve all configuration before opening the connection so malformed
+  // operator input cannot leak a live SQLite handle when startup aborts.
+  const db = new DatabaseSync(dbPath);
   // node:sqlite doesn't expose `db.pragma()` — use exec() directly.
   // Same effect, slightly different ergonomics.
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA foreign_keys = ON");
   db.exec("PRAGMA synchronous = NORMAL");
-  db.exec("PRAGMA cache_size = -64000"); // 64MB cache
+  db.exec(sqliteCacheSizePragma(cacheMb));
+  // Defence in depth for lost races with another process. Primary
+  // serialization is the per-index lock in index-write-lock.ts (sverklo-ute).
+  db.exec("PRAGMA busy_timeout = 5000");
 
   db.exec(SCHEMA);
+
+  migrateSymbolRefsSchema(db);
 
   // Run additive migrations for existing databases. Each is idempotent via
   // try/catch since ALTER TABLE ADD COLUMN throws if the column exists.
   for (const stmt of MIGRATIONS) {
     try {
       db.exec(stmt);
-    } catch {
-      // Column already exists — expected on already-migrated dbs
+    } catch (error) {
+      // Only an idempotent duplicate-column failure is expected. Disk,
+      // corruption, permissions, and malformed-schema failures must abort
+      // startup rather than leaving a partially migrated database that looks
+      // usable to the indexer.
+      if (!isAlreadyAppliedMigration(error)) throw error;
     }
   }
+
+  // Observational gauge for resource diagnostics (configured size applied).
+  setResourceRuntimeSnapshot({
+    sqliteCacheMbObserved: readSqliteCacheMb(db),
+  });
 
   return db;
 }

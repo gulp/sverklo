@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Indexer } from "./indexer.js";
 import { getProjectConfig } from "../utils/config.js";
 import {
@@ -9,7 +10,9 @@ import {
   getDataVersion,
   setDataVersion,
   CURRENT_DATA_VERSION,
+  isAlreadyAppliedMigration,
 } from "../storage/database.js";
+import { SymbolRefStore } from "../storage/symbol-ref-store.js";
 
 // Tests for the data-version migration runner (issue #13 rollout).
 //
@@ -51,6 +54,13 @@ describe("data-version migration", () => {
       ].join("\n"),
       "utf-8"
     );
+  });
+
+  it("only suppresses the duplicate-column error used by idempotent upgrades", () => {
+    expect(isAlreadyAppliedMigration(new Error("duplicate column name: tier"))).toBe(true);
+    expect(isAlreadyAppliedMigration(new Error("table is locked"))).toBe(false);
+    expect(isAlreadyAppliedMigration(new Error("disk I/O error"))).toBe(false);
+    expect(isAlreadyAppliedMigration(new TypeError("not SQL"))).toBe(false);
   });
 
   afterEach(() => {
@@ -95,9 +105,13 @@ describe("data-version migration", () => {
         .prepare("SELECT id FROM chunks WHERE name = 'run'")
         .get() as { id: number } | undefined;
       if (runChunk) {
+        const runFile = db
+          .prepare("SELECT file_id FROM chunks WHERE id = ?")
+          .get(runChunk.id) as { file_id: number } | undefined;
+        if (!runFile) throw new Error("run chunk has no owning file");
         db.prepare(
-          "INSERT INTO symbol_refs (source_chunk_id, target_name, line) VALUES (?, ?, ?)"
-        ).run(runChunk.id, "helper", 2);
+          "INSERT INTO symbol_refs (source_file_id, source_chunk_id, target_name, line) VALUES (?, ?, ?, ?)"
+        ).run(runFile.file_id, runChunk.id, "helper", 2);
       }
       setDataVersion(db, 1);
       db.close();
@@ -152,6 +166,63 @@ describe("data-version migration", () => {
     } finally {
       indexer2.close();
     }
+  });
+
+  it("migrates legacy chunk-owned refs idempotently and preserves rows", () => {
+    const dbPath = join(tmpRoot, "legacy.db");
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, language TEXT,
+        hash TEXT NOT NULL, last_modified INTEGER NOT NULL, size_bytes INTEGER NOT NULL,
+        pagerank REAL DEFAULT 0, indexed_at INTEGER NOT NULL);
+      CREATE TABLE chunks (id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL REFERENCES files(id),
+        type TEXT NOT NULL, name TEXT, signature TEXT, start_line INTEGER NOT NULL,
+        end_line INTEGER NOT NULL, content TEXT NOT NULL, description TEXT, token_count INTEGER NOT NULL);
+      CREATE TABLE symbol_refs (id INTEGER PRIMARY KEY,
+        source_chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+        target_name TEXT NOT NULL, line INTEGER,
+        UNIQUE(source_chunk_id, target_name, line));
+      CREATE INDEX idx_symrefs_source ON symbol_refs(source_chunk_id);
+      CREATE INDEX idx_symrefs_target ON symbol_refs(target_name);
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    `);
+    legacy.prepare("INSERT INTO meta (key, value) VALUES ('data_version', '10')").run();
+    legacy.prepare("INSERT INTO files VALUES (1, 'src/a.ts', 'typescript', '', 0, 1, 0, 0)").run();
+    legacy.prepare("INSERT INTO chunks VALUES (2, 1, 'function', 'run', NULL, 1, 3, 'helper()', NULL, 1)").run();
+    legacy.prepare("INSERT INTO symbol_refs VALUES (3, 2, 'helper', 2)").run();
+    legacy.close();
+
+    const migrated = createDatabase(dbPath);
+    // createDatabase upgrades the schema but deliberately does not stamp the
+    // data version; Indexer owns that data migration boundary.
+    expect(getDataVersion(migrated)).toBe(10);
+    const first = migrated.prepare("SELECT id, source_file_id, source_chunk_id, target_name, line FROM symbol_refs").all();
+    expect(first).toEqual([{ id: 3, source_file_id: 1, source_chunk_id: 2, target_name: "helper", line: 2 }]);
+    expect(migrated.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    const indexes = migrated.prepare("PRAGMA index_list(symbol_refs)").all() as { name: string }[];
+    expect(indexes.map((index) => index.name)).toEqual(expect.arrayContaining([
+      "idx_symrefs_file_target",
+      "idx_symrefs_chunk_target",
+      "idx_symrefs_target",
+    ]));
+    expect(new SymbolRefStore(migrated).getImpact("helper")).toEqual([
+      {
+        chunk_id: 2,
+        chunk_name: "run",
+        chunk_type: "function",
+        file_path: "src/a.ts",
+        start_line: 1,
+        end_line: 3,
+        ref_line: 2,
+      },
+    ]);
+    migrated.close();
+
+    const reopened = createDatabase(dbPath);
+    expect(reopened.prepare("SELECT id, source_file_id, source_chunk_id, target_name, line FROM symbol_refs").all()).toEqual(first);
+    expect(reopened.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    reopened.close();
   });
 
   it("migration handles an empty database (no chunks) without erroring", () => {

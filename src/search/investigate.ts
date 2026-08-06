@@ -4,6 +4,14 @@ import type { IndexGraph } from "../indexer/index-graph.js";
 import { cosineSimilarity } from "../indexer/embedder.js";
 import type { SearchResult, CodeChunk, FileRecord } from "../types/index.js";
 import { expandTokens, expandFtsQuery } from "./synonyms.js";
+import { TopKIdHeap } from "./topk-heap.js";
+import {
+  RetrievalBudgetGuard,
+  formatIncompleteRetrievalMarker,
+  resolveRetrievalMaxCandidates,
+  type RetrievalBudgetSnapshot,
+  type RetrievalBudgetExceedMode,
+} from "./retrieval-budget.js";
 
 const RRF_K = 60;
 
@@ -44,6 +52,8 @@ export interface InvestigateResult {
   query: string;
   hits: InvestigateHit[];
   budget_used: Record<RetrievalMethod, number>;
+  /** Present when a retrieval scan stopped early or hit a resource gate. */
+  retrieval?: RetrievalBudgetSnapshot;
 }
 
 export interface InvestigateOptions {
@@ -71,6 +81,17 @@ export interface InvestigateOptions {
    * whether it's a strict improvement before the default flips).
    */
   expandUpstream?: boolean;
+  /** Hard ceiling on embeddings considered by the vector broadcast scan. */
+  maxCandidates?: number;
+  /** Absolute deadline (epoch ms) for the whole investigate call. */
+  deadlineAtMs?: number;
+  signal?: AbortSignal;
+  /**
+   * Vector-scan overflow policy. Default `mark` keeps hits but attaches
+   * an explicit incomplete marker. Use `throw` to surface
+   * RETRIEVAL_BUDGET_EXCEEDED as a hard error.
+   */
+  onBudgetExceed?: RetrievalBudgetExceedMode;
 }
 
 /**
@@ -87,6 +108,15 @@ export async function runInvestigate(
 
   const fileCache = buildFileCache(indexer);
 
+  const retrievalGuard = new RetrievalBudgetGuard({
+    maxCandidates: resolveRetrievalMaxCandidates(opts.maxCandidates),
+    deadlineAtMs: opts.deadlineAtMs,
+    signal: opts.signal,
+    onExceed: opts.onBudgetExceed ?? "mark",
+    operation: "investigate_vector_scan",
+  });
+  retrievalGuard.checkGates();
+
   // Synonym-expanded FTS query: "check" → "check OR verify OR validate OR audit"
   // so questions phrased in natural language reach files named after their
   // verbs (verify.ts, validate.ts, etc.). Vector channel doesn't need this
@@ -96,7 +126,14 @@ export async function runInvestigate(
   // Q1: split vector retrieval so doc chunks (long markdown sections) can't
   // drown out focused function bodies. Each channel ranks independently in
   // RRF; code is the primary signal, docs add a complementary surface.
-  const { code: vec, doc: docVec } = await runVectorSplit(indexer, opts.query, budget, opts.scope);
+  const { code: vec, doc: docVec } = await runVectorSplit(
+    indexer,
+    opts.query,
+    budget,
+    opts.scope,
+    retrievalGuard
+  );
+  retrievalGuard.logOutcome();
   // Symbol/refs channels expand tokens so "check" hits chunks named
   // verifyEvidence, validateInput, etc.
   const symTokens = expandTokens(extractSymbolTokens(opts.query));
@@ -163,6 +200,7 @@ export async function runInvestigate(
 
   hits.sort((a, b) => b.score - a.score);
 
+  const snap = retrievalGuard.snapshot;
   return {
     query: opts.query,
     hits,
@@ -176,6 +214,7 @@ export async function runInvestigate(
       path: pathDefs.length,
       upstream: upstreamIds.length,
     },
+    retrieval: snap.incomplete || snap.candidates_seen > 0 ? snap : undefined,
   };
 }
 
@@ -211,6 +250,7 @@ function expandViaTypedEdges(indexer: IndexFiles & IndexCode & IndexGraph, seedI
     if (seed.name) {
       const callers = indexer.symbolRefStore.getImpact(seed.name, 5);
       for (const r of callers) {
+        if (r.chunk_id === null) continue;
         if (seen.has(r.chunk_id)) continue;
         seen.add(r.chunk_id);
         out.push({ id: r.chunk_id, weight: EDGE_WEIGHTS.calls });
@@ -393,7 +433,8 @@ async function runVectorSplit(
   indexer: IndexFiles & IndexCode & IndexGraph,
   query: string,
   budget: number,
-  scope?: string
+  scope: string | undefined,
+  retrievalGuard: RetrievalBudgetGuard
 ): Promise<{ code: number[]; doc: number[] }> {
   const [queryVector] = await indexer.embed([query]);
   if (!queryVector) return { code: [], doc: [] };
@@ -403,42 +444,36 @@ async function runVectorSplit(
   // code chunks (function/class/type/etc) and doc chunks (doc_section /
   // doc_code). Each list contributes its own ordered ranks to RRF.
   //
-  // Architectural review 2026-05-13 flagged the prior implementation as
-  // CRITICAL (P1 in Performance synthesis): it loaded all embeddings
-  // into a Map, then called chunkStore.getById(chunkId) per row — an
-  // N+1 against ~50k chunks on every warm investigate call. The new
-  // path JOINs embeddings ⋈ chunks in one SQLite query so the
-  // per-row cost is just the cosine + the type bucket check.
-  const allEmbeddings = indexer.embeddingStore.getAllWithMeta();
-
-  // Lazy: only materialize the file lookup when scope filtering is on.
-  // Saves a fileStore.getAll() scan on the common unscoped case.
+  // Memory-bounded path (sverklo-1ht.5.1 + 5.2 + 5.3): stream embeddings
+  // via iterateWithMeta, retain Top-K per bucket, and enforce the
+  // retrieval candidate / deadline / cancel guard between rows.
   let fileCache: Map<number, FileRecord> | null = null;
   if (scope) {
     fileCache = new Map<number, FileRecord>();
     for (const f of indexer.fileStore.getAll()) fileCache.set(f.id, f);
   }
 
-  const codeScored: { id: number; score: number }[] = [];
-  const docScored: { id: number; score: number }[] = [];
+  const codeHeap = new TopKIdHeap(budget);
+  const docHeap = new TopKIdHeap(Math.ceil(budget / 2));
 
-  for (const row of allEmbeddings) {
+  for (const row of indexer.embeddingStore.iterateWithMeta({
+    signal: retrievalGuard.signal,
+  })) {
+    if (!retrievalGuard.observe()) break;
     if (fileCache) {
       const file = fileCache.get(row.file_id);
       if (!file || !file.path.startsWith(scope!)) continue;
     }
     const score = cosineSimilarity(queryVector, row.vector);
     if (row.chunk_type === "doc_section" || row.chunk_type === "doc_code") {
-      docScored.push({ id: row.chunk_id, score });
+      docHeap.offer(row.chunk_id, score);
     } else {
-      codeScored.push({ id: row.chunk_id, score });
+      codeHeap.offer(row.chunk_id, score);
     }
   }
-  codeScored.sort((a, b) => b.score - a.score);
-  docScored.sort((a, b) => b.score - a.score);
   return {
-    code: codeScored.slice(0, budget).map((x) => x.id),
-    doc: docScored.slice(0, Math.ceil(budget / 2)).map((x) => x.id),
+    code: codeHeap.idsDesc(),
+    doc: docHeap.idsDesc(),
   };
 }
 
@@ -640,6 +675,7 @@ function runRefs(indexer: IndexFiles & IndexCode & IndexGraph, tokens: string[],
   for (const t of tokens) {
     const impacts = indexer.symbolRefStore.getImpact(t, perToken);
     for (const r of impacts) {
+      if (r.chunk_id === null) continue;
       if (seen.has(r.chunk_id)) continue;
       seen.add(r.chunk_id);
       ids.push(r.chunk_id);
@@ -766,6 +802,11 @@ export function formatInvestigate(result: InvestigateResult, maxHits: number = 1
     parts.push(
       "No candidates surfaced across any signal. Try a broader query or a specific symbol name."
     );
+  }
+
+  if (result.retrieval?.incomplete) {
+    parts.push("");
+    parts.push(formatIncompleteRetrievalMarker(result.retrieval));
   }
 
   return parts.join("\n");

@@ -79,4 +79,19 @@ describe("formatInvestigate", () => {
     const out = formatInvestigate(empty);
     expect(out).toContain("No candidates");
   });
+
+  it("surfaces an explicit retrieval_incomplete marker (never silent)", () => {
+    const r = mkResult();
+    r.retrieval = {
+      candidates_seen: 3,
+      max_candidates: 3,
+      incomplete: true,
+      reason: "RETRIEVAL_BUDGET_EXCEEDED",
+      deadline_at_ms: Date.now() + 1000,
+    };
+    const out = formatInvestigate(r);
+    expect(out).toContain("retrieval_incomplete");
+    expect(out).toContain("RETRIEVAL_BUDGET_EXCEEDED");
+    expect(out).toContain("not a complete corpus scan");
+  });
 });

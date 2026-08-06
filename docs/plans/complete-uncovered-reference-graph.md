@@ -2,8 +2,8 @@
 type: Plan
 title: Complete symbol references outside retrieval chunks
 description: Preserve retrieval chunks while storing graph references from uncovered source ranges so refs and impact do not silently omit valid callers.
-status: draft
-execution: not-started
+status: complete
+execution: completed
 generated: { by: GPT-5, at: 2026-08-06T00:00:00+03:00 }
 stale_after: 2026-09-06
 sources:
@@ -17,6 +17,13 @@ extraction: { count: 0, mode: fixed }
 
 **Finding:** `createWorkspaceLock` has 13 exact source occurrences in frog, but Sverklo returns 9 because two real call sites and two imports lie outside indexed chunks; upstream issue #16 fixed skipped declarations, not uncovered code between declarations.
 **Change:** Keep semantic retrieval chunks unchanged and add file-owned graph references for uncovered source ranges.
+
+**Fixture drift note:** The numeric finding above is the baseline captured when
+this plan was written. The shared frog working tree has since gained additional
+`createWorkspaceLock` occurrences, so current verification must assert the
+invariant (all call sites are graph-visible while imports and the declaration are
+not call edges) in addition to retaining the baseline counts as historical
+evidence.
 
 Owner: Sverklo maintainers
 Repo: /home/gulp/src/sverklo
@@ -92,7 +99,7 @@ Steps:
 
 **Acceptance criteria:**
 - AC3.1 — A fresh index of the frog fixture reports the two scheduler call sites for `createWorkspaceLock` at lines 238 and 240 through `refs`/`impact`.
-- AC3.2 — The current fixture’s `rg` count remains 13, while graph results increase from 9 to 11 because imports are not call edges under C4.
+- AC3.2 — On the baseline fixture, the `rg` count remains 13 while graph results increase from 9 to 11 because imports are not call edges under C4; on later fixture revisions, the exact-match count may grow, but every call site is graph-visible and import/declaration-only matches remain excluded.
 - AC3.3 — `reindexFile()` after removing one uncovered call removes exactly that file-owned row and leaves unrelated files unchanged.
 - AC3.4 — Retrieval chunk count, chunk contents, embeddings, and search results for an unchanged file are byte-for-byte unchanged except for graph-derived metadata.
 - AC3.5 — A forced indexing failure leaves no partial file-owned references for the failed file.

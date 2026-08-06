@@ -3,6 +3,8 @@ export interface ProjectConfig {
   name: string;
   dataDir: string;
   dbPath: string;
+  /** Sidecar exclusive write lock next to index.db (`sverklo-ute`). */
+  lockPath: string;
 }
 
 export interface FileRecord {
@@ -166,6 +168,14 @@ export interface IndexStatus {
    * unchanged.
    */
   branch?: string | null;
+  /**
+   * User-facing repo selector for this session/call (`name` or
+   * `name@worktree`). Set by MCP/HTTP when a selector was resolved
+   * (sverklo-c66.4). Absent on bare single-repo local servers.
+   */
+  selector?: string;
+  /** Worktree token when selector used `repo@worktree`; otherwise omitted. */
+  worktree?: string;
 }
 
 export interface ParsedChunk {
