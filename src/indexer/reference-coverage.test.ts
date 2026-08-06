@@ -36,6 +36,26 @@ describe("uncovered graph references", () => {
     expect(extractUncoveredReferences(source, [])).toEqual([{ name: "run", line: 4 }]);
   });
 
+  it("rejects invalid spans without producing out-of-file lines", () => {
+    const source = "run();\nkeep();\n";
+    expect(extractUncoveredReferences(source, [
+      chunk(-20, -1),
+      chunk(99, 120),
+      chunk(1, 1),
+    ])).toEqual([{ name: "keep", line: 2 }]);
+  });
+
+  it("stays within the bounded extraction budget for a large source", () => {
+    const source = Array.from({ length: 20_000 }, (_, index) =>
+      index % 2 === 0 ? "const value = 1;" : "run();",
+    ).join("\n");
+    const started = performance.now();
+    const refs = extractUncoveredReferences(source, []);
+    const elapsedMs = performance.now() - started;
+    expect(refs).toHaveLength(10_000);
+    expect(elapsedMs).toBeLessThan(2_000);
+  });
+
   it("proves parser-to-index-to-public-refs coverage for file-owned calls", async () => {
     const root = mkdtempSync(join(tmpdir(), "sverklo-reference-e2e-"));
     const sourcePath = join(root, "scheduler.mjs");

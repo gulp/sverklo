@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createDatabase } from "./database.js";
 import { SymbolRefStore } from "./symbol-ref-store.js";
+import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,5 +28,22 @@ describe("file-owned symbol references", () => {
       db.close();
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("fails loudly when a legacy row has no resolvable source chunk", () => {
+    const root = mkdtempSync(join(tmpdir(), "sverklo-symbol-ref-migration-"));
+    const dbPath = join(root, "index.db");
+    const current = createDatabase(dbPath);
+    current.close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec("DROP INDEX IF EXISTS idx_symrefs_source");
+    raw.exec("DROP INDEX IF EXISTS idx_symrefs_file");
+    raw.exec("DROP INDEX IF EXISTS idx_symrefs_target");
+    raw.exec("ALTER TABLE symbol_refs RENAME TO symbol_refs_backup");
+    raw.exec("CREATE TABLE symbol_refs (id INTEGER PRIMARY KEY, source_chunk_id INTEGER NOT NULL, target_name TEXT NOT NULL, line INTEGER)");
+    raw.prepare("INSERT INTO symbol_refs VALUES (?, ?, ?, ?)").run(1, 999, "orphan", 4);
+    raw.close();
+    expect(() => createDatabase(dbPath)).toThrow(/would lose rows/);
+    rmSync(root, { recursive: true, force: true });
   });
 });

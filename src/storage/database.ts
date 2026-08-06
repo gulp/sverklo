@@ -220,7 +220,6 @@ CREATE INDEX IF NOT EXISTS idx_chunks_type ON chunks(type);
 CREATE INDEX IF NOT EXISTS idx_deps_source ON dependencies(source_file_id);
 CREATE INDEX IF NOT EXISTS idx_deps_target ON dependencies(target_file_id);
 CREATE INDEX IF NOT EXISTS idx_symrefs_source ON symbol_refs(source_chunk_id);
-CREATE INDEX IF NOT EXISTS idx_symrefs_file ON symbol_refs(source_file_id);
 CREATE INDEX IF NOT EXISTS idx_symrefs_target ON symbol_refs(target_name);
 CREATE INDEX IF NOT EXISTS idx_memories_category ON memories(category);
 CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at);
@@ -365,7 +364,10 @@ function hasColumn(db: Database, table: string, column: string): boolean {
 
 /** Upgrade the pre-v11 chunk-only symbol_refs table without losing rows. */
 function migrateSymbolRefsSchema(db: Database): void {
-  if (hasColumn(db, "symbol_refs", "source_file_id")) return;
+  if (hasColumn(db, "symbol_refs", "source_file_id")) {
+    db.exec("CREATE INDEX IF NOT EXISTS idx_symrefs_file ON symbol_refs(source_file_id)");
+    return;
+  }
   db.exec("BEGIN");
   try {
     db.exec("DROP INDEX IF EXISTS idx_symrefs_source");
