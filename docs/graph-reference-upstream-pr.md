@@ -63,6 +63,15 @@ overlapping and malformed spans, large-source bounded extraction, public
 `refs`/impact provenance, wildcard escaping, legacy migration idempotency and
 orphan refusal, and rollback after forced embedding failure.
 
+One built-branch fixture measurement (240-line JavaScript file, deterministic
+four-dimensional test provider) recorded: full index `10.05 ms`, incremental
+reindex `1.28 ms`, `refs` `0.84 ms`, `impact` `0.34 ms`, two embedding-provider
+calls for the two indexing operations, and a 4 KiB SQLite main database. The
+20,000-line extraction regression stayed below its 2-second test budget. These
+are smoke measurements, not cross-machine performance claims; CI should retain
+the bounded-work assertion and maintainers should choose a representative
+large-repository baseline before setting a hard overhead budget.
+
 The parallel Vitest run was not used as the release gate: host contention caused
 intermittent 10–15 second setup timeouts. The same complete suite passed serially
 with one worker; the failures did not reproduce in serial focused or full runs.
