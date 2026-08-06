@@ -35,7 +35,8 @@
     "bench:swe": "node --experimental-strip-types --no-warnings benchmark/src/swe/index.ts",
     "bench:memory-baseline": "node --experimental-strip-types --no-warnings benchmark/memory-baseline/run.ts",
     "bench:observe-compare": "node --experimental-strip-types --no-warnings benchmark/memory-baseline/observe-compare-cli.ts",
-    "bench:sqlite-cache": "node benchmark/sqlite-cache.ts"
+    "bench:sqlite-cache": "node benchmark/sqlite-cache.ts",
+    "guard:vmpi-smoke": "node scripts/model-guard-vmpi-smoke.mjs"
   },
   "keywords": [
     "sverklo",
