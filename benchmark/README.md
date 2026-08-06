@@ -86,3 +86,19 @@ comparison until v2 is validated. Run with `npm run benchmark -- <path>`.
 It produces the misleading "5× fewer tokens" headline because it has no
 quality gate — it compares "found something" to "found something else"
 as if both were correct.
+
+## SQLite cache comparison (`sverklo-1ht.7.2`)
+
+The cache benchmark uses one deterministic file/chunk/embedding fixture at 8,
+16, 32, and 64 MiB. Each setting runs in a separate Node process so RSS is
+comparable; the report records observed PRAGMA size, indexing latency,
+retrieval latency, row counts, and a correctness verdict.
+
+```bash
+npm run build
+npm run bench:sqlite-cache -- --rows 5000 > /tmp/sverklo-sqlite-cache.json
+```
+
+Every result must have `correct: true`; a failed count is a failed benchmark,
+not a tunable performance result. Runtime cache size is a PRAGMA setting, so
+v10/v11 databases require no schema migration merely to change it.
