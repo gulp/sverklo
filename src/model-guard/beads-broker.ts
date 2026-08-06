@@ -100,6 +100,13 @@ export class BeadsBroker {
     return after
   }
 
+  async status (id: string): Promise<BeadRecord> {
+    if (!/^\S+$/.test(id)) {
+      throw new BrokerError('Bead ID must be a non-empty token', 'AUTHORIZATION_DENIED')
+    }
+    return this.show(id)
+  }
+
   private currentModel (): SupportedModelId {
     const metadata = typeof this.options.model === 'function'
       ? this.options.model()
