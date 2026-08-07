@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { copyFile, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
+import { VmCheckpoint } from '@earendil-works/gondolin'
 
 export const CHECKPOINT_SCHEMA_VERSION = 1
 
@@ -103,7 +104,16 @@ async function validateGeneration (dir: string, manifest: CheckpointManifest): P
   if (!/^[A-Za-z0-9._-]+$/.test(manifest.diskFile) || !/^[A-Za-z0-9._-]+$/.test(manifest.metadataFile)) throw new Error('CHECKPOINT_INVALID: invalid file name')
   if (await sha256(join(dir, manifest.diskFile)) !== manifest.diskSha256) throw new Error('CHECKPOINT_INVALID: checkpoint hash mismatch')
   if (await sha256(join(dir, manifest.metadataFile)) !== manifest.metadataSha256) throw new Error('CHECKPOINT_INVALID: metadata hash mismatch')
-  parseMetadata(await readFile(join(dir, manifest.metadataFile), 'utf8'))
+  const metadata = parseMetadata(await readFile(join(dir, manifest.metadataFile), 'utf8'))
+  let checkpoint: VmCheckpoint
+  try {
+    checkpoint = VmCheckpoint.load(join(dir, manifest.diskFile))
+  } catch (error) {
+    throw new Error(`CHECKPOINT_INVALID: Gondolin trailer is missing or invalid (${String(error)})`)
+  }
+  if (checkpoint.guestAssetBuildId !== metadata.gondolinAssetId) {
+    throw new Error('CHECKPOINT_INVALID: Gondolin guest asset identity mismatch')
+  }
 }
 
 async function sha256 (path: string): Promise<string> {

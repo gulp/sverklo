@@ -24,6 +24,9 @@ export function createGondolinVmFactory (options: GondolinFactoryOptions = {}): 
       throw new Error('KVM_UNAVAILABLE: /dev/kvm must be readable and writable for Gondolin VMPI')
     }
     const checkpoint = VmCheckpoint.load(runtime.checkpointPath)
+    if (checkpoint.guestAssetBuildId !== runtime.artifact.manifest.gondolinGuestAssetBuildId) {
+      throw new Error('GONDOLIN_INVALID: checkpoint and runtime artifact guest assets differ')
+    }
     const { httpHooks } = createHttpHooks({ allowedHosts: [] })
     const mounts: Record<string, RealFSProvider> = {
       '/workspace': new RealFSProvider(runtime.workspacePath),

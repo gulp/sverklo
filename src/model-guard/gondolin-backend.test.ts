@@ -13,6 +13,7 @@ const manifest: RuntimeArtifactManifest = {
   piVersion: 'pi-1',
   extensionVersion: 'ext-1',
   guardVersion: 'guard-1',
+  gondolinGuestAssetBuildId: 'asset-1',
   target: { os: 'linux', libc: 'musl', arch: 'x64' },
   files: [{ path: 'bundle.tgz', bytes: payload.length, sha256: createHash('sha256').update(payload).digest('hex') }],
 }

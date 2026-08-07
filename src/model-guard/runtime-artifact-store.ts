@@ -15,6 +15,7 @@ export interface RuntimeArtifactManifest {
   piVersion: string
   extensionVersion: string
   guardVersion: string
+  gondolinGuestAssetBuildId: string
   target: { os: string; libc: string; arch: string }
   files: RuntimeArtifactFile[]
 }
@@ -116,7 +117,7 @@ export class RuntimeArtifactStore {
 
 function validateManifest (manifest: RuntimeArtifactManifest): void {
   if (manifest.schemaVersion !== RUNTIME_ARTIFACT_SCHEMA_VERSION ||
-      [manifest.piVersion, manifest.extensionVersion, manifest.guardVersion].some(value => typeof value !== 'string' || value.length === 0) ||
+      [manifest.piVersion, manifest.extensionVersion, manifest.guardVersion, manifest.gondolinGuestAssetBuildId].some(value => typeof value !== 'string' || value.length === 0) ||
       !isRecord(manifest.target) ||
       [manifest.target.os, manifest.target.libc, manifest.target.arch].some(value => typeof value !== 'string' || value.length === 0) ||
       !Array.isArray(manifest.files)) throw new Error('ARTIFACT_INVALID: malformed manifest')

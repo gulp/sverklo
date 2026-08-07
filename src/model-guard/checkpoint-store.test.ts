@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { CheckpointStore, type GuardCheckpointMetadata } from './checkpoint-store.js'
+import { VmCheckpoint } from '@earendil-works/gondolin'
 
 const metadata: GuardCheckpointMetadata = {
   schemaVersion: 1,
@@ -22,6 +23,7 @@ describe('CheckpointStore', () => {
     try {
       const source = join(dir, 'source.qcow2')
       writeFileSync(source, 'checkpoint')
+      VmCheckpoint.writeTrailer(source, { version: 1, name: 'test', createdAt: new Date().toISOString(), diskFile: 'source.qcow2', guestAssetBuildId: 'asset-1', snapshotKind: 'disk' })
       const store = new CheckpointStore(join(dir, 'store'))
       const published = await store.publish(source, metadata)
       const loaded = await store.loadCurrent()
@@ -38,6 +40,7 @@ describe('CheckpointStore', () => {
     try {
       const source = join(dir, 'source.qcow2')
       writeFileSync(source, 'checkpoint')
+      VmCheckpoint.writeTrailer(source, { version: 1, name: 'test', createdAt: new Date().toISOString(), diskFile: 'source.qcow2', guestAssetBuildId: 'asset-1', snapshotKind: 'disk' })
       const store = new CheckpointStore(join(dir, 'store'))
       const published = await store.publish(source, metadata)
       writeFileSync(join(dir, 'store', published.generation, published.diskFile), 'tampered')
