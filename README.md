@@ -625,6 +625,7 @@ npm run verify:plugin-sync            # Check plugin synchronization
 npm run bench:memory-baseline         # Bounded-memory baseline harness
 npm run bench:observe-compare -- --observe FILE --baseline FILE --out FILE
 npm run guard:vmpi-smoke              # VMPI prerequisite and containment smoke check
+npm run guard:vmpi-gate                # Live Gate C/D runner (requires explicit VMPI_* inputs)
 ```
 
 The bounded runtime is controlled by `SVERKLO_RESOURCE_MODE=bounded|observe|legacy|unbounded`,

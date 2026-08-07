@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
-import { access, constants, mkdir } from 'node:fs/promises'
+import { access, constants, mkdir, rm, writeFile } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { VmCheckpoint } from '@earendil-works/gondolin'
 
 const execFileAsync = promisify(execFile)
 const correlationId = `vmpi-${Date.now().toString(36)}`
@@ -62,6 +63,9 @@ async function main () {
     try {
       await mkdir(stateDir, { recursive: true })
       await access(stateDir, constants.R_OK | constants.W_OK)
+      const probe = `${stateDir}/.vmpi-write-probe-${process.pid}`
+      await writeFile(probe, 'ok', { flag: 'wx' })
+      await rm(probe, { force: true })
       event('prerequisite.state', 'ok', { path: stateDir })
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
@@ -80,11 +84,13 @@ async function main () {
   } else {
     try {
       await access(checkpointPath, constants.R_OK)
-      event('prerequisite.checkpoint', 'ok', { path: checkpointPath })
+      const checkpoint = VmCheckpoint.load(checkpointPath)
+      event('prerequisite.checkpoint', 'ok', { path: checkpointPath, guest_asset_build_id: checkpoint.guestAssetBuildId })
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
-      event('prerequisite.checkpoint', 'infrastructure_unavailable', { reason_code: 'CHECKPOINT_UNAVAILABLE', message: detail })
-      failures.push('CHECKPOINT_UNAVAILABLE')
+      const reasonCode = detail.includes('trailer') || detail.includes('checkpoint') ? 'CHECKPOINT_INVALID' : 'CHECKPOINT_UNAVAILABLE'
+      event('prerequisite.checkpoint', 'infrastructure_unavailable', { reason_code: reasonCode, message: detail })
+      failures.push(reasonCode)
     }
   }
   if (failures.length > 0) {

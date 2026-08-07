@@ -29,6 +29,26 @@ containing all missing reason codes. It refuses TCG fallback when KVM is
 unavailable. The `vmpi` CLI is not invoked; Gondolin package availability is
 checked directly.
 
+After the smoke check is green, Gate C requires these additional inputs:
+
+```bash
+VMPI_CHECKPOINT_PATH=/var/lib/sverklo-vmpi/base.qcow2 \
+VMPI_ARTIFACT_STORE=/var/lib/sverklo-vmpi/artifacts \
+VMPI_ARTIFACT_MANIFEST=/var/lib/sverklo-vmpi/runtime-manifest.json \
+VMPI_ARTIFACT_SOURCE=/var/lib/sverklo-vmpi/runtime-source \
+VMPI_DB_PATH=/srv/project/.beads/beads.db \
+VMPI_WORKSPACE=/srv/project \
+VMPI_EXTENSION_DIR=/var/lib/sverklo-vmpi/extensions \
+VMPI_MODEL=glm-5.2 \
+npm run guard:vmpi-gate
+```
+
+`guard:vmpi-gate` resumes the validated checkpoint, starts the host broker,
+installs and verifies the pinned runtime, exercises `ready`, runs Pi with
+direct argv, and performs graceful cleanup. Set `VMPI_GATE_MODE=parity` to add
+the wrong-model denial probe. Exit code `3` is an infrastructure/configuration
+classification; exit code `1` is a functional gate failure.
+
 ## Resource defaults
 
 The first live tracer uses one VM at a time. The VM memory and CPU values must
@@ -62,13 +82,14 @@ contents, or unredacted guest output.
 
 ## Current implementation boundary
 
-The host-side broker, authenticated transport, model identity checks, run
-controller, generated guest configuration, workspace staging, checkpoint
-generation store, resource admission, quotas, runtime-artifact validation,
-session merge store, and fake-backend tests are implemented. The live
-Gondolin factory and full Pi/checkpoint/session execution wiring remain an
-integration boundary. On hosts without KVM, the smoke result is an explicit
-infrastructure-unavailable result rather than evidence of a successful VM run.
+The host-side broker, authenticated transport, claim reconciliation, model
+identity checks, run controller, `GuestRun` contract, generated guest
+configuration, workspace staging, checkpoint trailer validation, resource
+admission, quotas, runtime-artifact installation, session merge store, and
+fake/streaming tests are implemented. A live checkpoint-backed result remains
+environment evidence and must come from `guard:vmpi-gate`; on hosts without
+KVM, the smoke result is an explicit infrastructure-unavailable result rather
+than evidence of a successful VM run.
 
 ## Alerts and recovery
 

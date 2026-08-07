@@ -344,6 +344,8 @@ of that seam instead of being hidden behind a misleading `Promise` shape.
 ### Deliverables
 
 - Live VMPI ready/parity runner and infrastructure skip classification.
+- `scripts/model-guard-vmpi-gate.mjs` with explicit Gate C/D environment inputs,
+  redacted structured events, and exit-code classification.
 - Security containment test report.
 - Rollout/rollback runbook with checkpoint rebuild and session recovery.
 - Final verification receipt and release checklist.
