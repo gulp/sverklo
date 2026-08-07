@@ -1,11 +1,13 @@
 import { execFile } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { describe, expect, it } from 'vitest'
 import { BrokerClient } from './broker-client.js'
 import { BrokerServer } from './broker-server.js'
+import { encodeFrame } from './protocol.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -36,6 +38,63 @@ describe('authenticated broker transport', () => {
       await expect(wrongModel.request('ready', 'deepseek-v4-flash')).rejects.toThrow('MODEL_NOT_SUPPORTED')
       const wrongToken = new BrokerClient({ ...endpoint, token: 'wrong-token' })
       await expect(wrongToken.request('ready', 'glm-5.2')).rejects.toThrow('UNAUTHORIZED')
+    } finally {
+      await server?.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects expired leases and deduplicates identical request IDs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sverklo-broker-'))
+    const workDir = join(dir, 'work')
+    mkdirSync(workDir)
+    let server: BrokerServer | undefined
+    try {
+      await execFileAsync('br', ['init', '--prefix', 'transport', '--json'], { cwd: workDir, timeout: 10_000 })
+      server = new BrokerServer({ model: () => 'glm-5.2', dbPath: join(workDir, '.beads', 'beads.db'), timeoutMs: 100 })
+      const endpoint = await server.listen()
+      await new Promise(resolve => setTimeout(resolve, 650))
+      await expect(new BrokerClient(endpoint).request('ready', 'glm-5.2')).rejects.toThrow('LEASE_EXPIRED')
+
+      await server.close()
+      server = new BrokerServer({ model: () => 'glm-5.2', dbPath: join(workDir, '.beads', 'beads.db') })
+      const live = await server.listen()
+      const request = encodeFrame({
+        version: 1,
+        runId: live.runId,
+        leaseId: live.leaseId,
+        leaseExpiresAt: live.leaseExpiresAt,
+        requestId: 'duplicate-ready',
+        token: live.token,
+        model: 'glm-5.2',
+        operation: 'ready',
+      })
+      const responses = await new Promise<string[]>((resolve, reject) => {
+        const socket = connect(live.port, live.host)
+        let buffer = ''
+        const lines: string[] = []
+        const timer = setTimeout(() => reject(new Error('duplicate request test timed out')), 2_000)
+        socket.setEncoding('utf8')
+        socket.on('error', reject)
+        socket.on('data', chunk => {
+          buffer += chunk
+          let newline = buffer.indexOf('\n')
+          while (newline >= 0) {
+            lines.push(buffer.slice(0, newline))
+            buffer = buffer.slice(newline + 1)
+            newline = buffer.indexOf('\n')
+          }
+          if (lines.length === 2) {
+            clearTimeout(timer)
+            socket.destroy()
+            resolve(lines)
+          }
+        })
+        socket.on('connect', () => socket.write(Buffer.concat([request, request])))
+      })
+      expect(responses).toHaveLength(2)
+      expect(JSON.parse(responses[0])).toEqual(JSON.parse(responses[1]))
+
     } finally {
       await server?.close()
       rmSync(dir, { recursive: true, force: true })

@@ -7,6 +7,33 @@ upstream-repository work.
 
 ## 1. Mission and scope
 
+### Required architecture
+
+Define these interfaces before implementing the tracer:
+
+- `RunController`: owns the run ID, correlation ID, parent deadline,
+  cancellation, terminalization, and cleanup ordering.
+- `Backend`: starts and stops one execution environment and exposes a bounded,
+  argv-preserving guest command operation.
+- `GuardTransport`: sends only the versioned `ready`, `status`, and `claim`
+  requests to the host broker.
+- `SessionStore`: snapshots, stages, validates, and commits session changes.
+- `CheckpointStore`: validates and atomically publishes checkpoint generations.
+- `Policy`: resolves backend mode, model identity, resource limits, and explicit
+  fallback behavior.
+
+`RunController` is the only component allowed to coordinate these interfaces.
+The VMPI backend must not make Beads decisions, select fallback behavior, or
+commit session state independently.
+
+The required run state machine is:
+
+`created -> broker_ready -> environment_ready -> guest_started -> active -> stopping -> committed | failed`
+
+`committed` and `failed` are terminal. Every transition is recorded once.
+Cleanup is idempotent and may run after either terminal state without changing
+the terminal result.
+
 ### Steps
 
 1. Implement a VMPI backend that runs the existing Pi model guard inside a
@@ -21,6 +48,8 @@ upstream-repository work.
 
 - A documented `direct`/`vmpi` backend boundary.
 - A host-owned VMPI run lifecycle wrapper.
+- A fake backend and fake clock implementing the same lifecycle interfaces for
+  deterministic failure testing.
 - A first tracer test for one `ready` request, cleanup, and capability expiry.
 - A reproducible record of infrastructure prerequisites and classifications.
 
@@ -41,6 +70,10 @@ upstream-repository work.
   or cleanup fails.
 - Every unavailable prerequisite is reported with an infrastructure reason
   code and a non-success exit classification.
+- No component other than the host policy/broker can authorize or mutate a
+  Beads record.
+- Illegal state transitions and duplicate terminalization are rejected and
+  produce one diagnostic event.
 
 ## 2. Current environment and assumptions
 
@@ -83,21 +116,41 @@ upstream-repository work.
 
 1. Start `BrokerServer` on loopback with an ephemeral port for every VMPI run.
 2. Generate a cryptographically random capability token per run.
-3. Pass only the endpoint hostname, port, token, protocol version, and run
-   expiry to the guest adapter through generated configuration.
-4. Revalidate the live model and Beads state immediately before every
+3. Create a capability lease containing a run ID, issued-at time, monotonic
+   expiry deadline, protocol version, and token fingerprint. Validate the lease
+   on every request.
+4. Pass only the endpoint hostname, port, lease ID, token, protocol version,
+   and expiry to the guest adapter through generated configuration.
+5. Revalidate the live model and Beads state immediately before every
    mutation, using the existing `ready`, `status`, and `claim` protocol.
-5. Close the broker and revoke the run capability on normal exit, cancellation,
+6. Close the broker and revoke the run capability on normal exit, cancellation,
    timeout, guest failure, and host merge failure.
+7. Define retry policy: `ready` and `status` may retry within the remaining
+   lease deadline; `claim` is not automatically retried after an ambiguous
+   timeout and must reconcile with `status` before any further mutation.
+
+The protocol request must carry `version`, `runId`, `requestId`, capability
+lease data, live model metadata, operation, and bounded operation payload. The
+server must bind the request to the active run and reject a request ID reused
+with a different normalized payload. If request-result caching is not used,
+`claim` remains non-retryable after an ambiguous response and reconciliation
+must use `status`.
 
 ### Deliverables
 
 - A `VmpiRun` or equivalent lifecycle module.
-- Explicit run state transitions: `created`, `broker_ready`, `vm_started`,
-  `guest_ready`, `closing`, `closed`, and `failed`.
+- Explicit run state transitions matching the controller state machine:
+  `created`, `broker_ready`, `environment_ready`, `guest_started`, `active`,
+  `stopping`, `committed`, and `failed`.
 - Structured lifecycle events containing correlation ID, run ID, backend,
   model ID, operation, phase, timeout budget, and redacted reason code.
+- A versioned event schema with `event_name`, `event_version`, monotonic
+  sequence number, timestamp, correlation ID, run ID, backend, model ID,
+  phase, outcome, reason code, and duration. Events are written to a bounded
+  JSONL artifact and summarized in a final result record.
 - Tests proving a token from a closed run cannot authorize a later request.
+- Protocol tests for expiry, duplicate request IDs, request-ID/payload
+  conflicts, broker restart, lost responses, and claim reconciliation.
 
 ### Constraints
 
@@ -114,6 +167,9 @@ upstream-repository work.
   mismatched model requests are rejected without invoking `br`.
 - Every terminal path closes the broker and records exactly one terminal event.
 - A broker outage cannot be reported as a successful claim.
+- A claim that may have reached `br` is never repeated solely because its
+  response was lost.
+- Expired or revoked leases cannot invoke `br`.
 
 ## 4. Guest configuration, mounts, and Pi adapter
 
@@ -169,16 +225,20 @@ upstream-repository work.
 3. Reject stale, incomplete, unsupported, or policy-incompatible checkpoints
    with actionable reason codes.
 4. Add an exclusive setup/checkpoint lock.
-5. Write a replacement checkpoint and metadata to temporary names, validate
-   them, then atomically replace the prior complete pair.
-6. Ensure readers see either the previous valid checkpoint or the complete new
-   checkpoint, never a partial file or mismatched metadata pair.
+5. Write each replacement into a new immutable generation directory containing
+   the qcow2 file and metadata.
+6. Validate the complete generation, flush required files, then atomically
+   replace one `CURRENT` manifest that names the generation and its hashes.
+7. Ensure readers resolve only the generation named by `CURRENT`; never infer
+   validity from an unreferenced file.
 
 ### Deliverables
 
 - Versioned checkpoint metadata type and validator.
 - Lock acquisition, timeout, stale-lock diagnosis, and cleanup behavior.
 - Atomic checkpoint replacement helper.
+- Generation manifest format, hash validation, durable publication, and safe
+  garbage collection of unreferenced generations.
 - Migration/rebuild documentation for old metadata, including the current
   timestamp-only sidecar.
 
@@ -196,28 +256,44 @@ upstream-repository work.
 - Concurrent setup attempts serialize.
 - A killed or failed setup leaves the previous valid checkpoint usable.
 - No reader observes a partial qcow2 file or metadata pair.
+- A crash before `CURRENT` replacement leaves the old generation usable.
+- A crash after `CURRENT` replacement leaves the newly named generation
+  complete and hash-valid.
 - Rebuilding or invalidating a checkpoint does not change Beads records.
 
 ## 6. Timeouts, cancellation, sessions, and resource limits
 
 ### Steps
 
-1. Define separate bounded budgets for VM startup, broker request, guest
-   command, session merge, and shutdown.
+1. Define one monotonic parent run deadline and child budgets for VM startup,
+   broker request, guest command, session merge, graceful shutdown, and forced
+   cleanup. No child budget may extend the parent deadline.
 2. Attach cancellation handlers before starting VM streams or child waits.
-3. On timeout or cancellation, stop guest work, close the VM, close the broker,
-   and clean temporary files within a bounded cleanup budget.
+3. On timeout or cancellation, stop accepting new broker requests, cancel guest
+   work, request graceful VM shutdown, wait for the shutdown budget, force-close
+   the VM/process group if needed, close the broker, and clean temporary files
+   within the remaining cleanup budget.
 4. Prepare the host session snapshot before launch.
-5. Merge session files back after normal exit, cancellation, guest failure, and
-   host-side merge failure using deterministic conflict rules.
-6. Enforce one-VM memory/CPU limits and a maximum concurrent VM count.
-7. Record resource usage, cleanup result, and timeout reason without prompts or
+5. Produce a merge manifest containing host pre-run hashes/sizes, guest hashes/
+   sizes, operation type, and a merge generation ID.
+6. Stage and validate every merged file before publishing any host change.
+7. Acquire a host session lock, verify host pre-run hashes are unchanged, and
+   atomically publish the staged files. A concurrent host edit fails closed and
+   preserves the staged recovery artifact.
+8. Make retries idempotent by recording the merge generation and source hashes;
+   never append the same guest bytes twice.
+9. Enforce one-VM memory/CPU limits and a maximum concurrent VM count.
+10. Record resource usage, cleanup result, and timeout reason without prompts or
    secrets.
 
 ### Deliverables
 
 - Timeout and cancellation policy with named reason codes.
+- Cleanup escalation policy distinguishing graceful shutdown, forced shutdown,
+  and leaked-resource detection.
 - Session merge manifest and conflict behavior.
+- Staged merge transaction, host session lock, conflict artifact, and
+  idempotent recovery command.
 - Resource admission/lease guard and cleanup diagnostics.
 - Tests for repeated success, timeout, cancellation, guest failure, partial
   merge, and broker outage.
@@ -235,6 +311,10 @@ upstream-repository work.
 - Startup, broker calls, commands, merge, and shutdown each honor their own
   deadline.
 - Every timeout and cancellation path closes all owned resources.
+- A stuck guest or QEMU process is force-terminated within the parent deadline,
+  and the result identifies whether graceful or forced cleanup was used.
+- No retry starts after the parent deadline or after a mutation has become
+  ambiguous.
 - Repeated runs do not leak VMs, sockets, temporary snapshots, or leases.
 - Session outcomes are deterministic for normal exit, cancellation, guest
   failure, and host merge failure.
@@ -245,7 +325,9 @@ upstream-repository work.
 ### Steps
 
 1. Replace any VMPI path that constructs `pi` invocation arguments inside
-   `/bin/sh -c` with an argv-preserving guest execution path.
+   `/bin/sh -c` with an argv-preserving guest execution path. The implementation
+   must use a direct guest argv/PTY API or a fixed guest launcher that receives
+   a length-delimited argv payload; JSON quoting inside a shell is prohibited.
 2. Define the exact guest command and environment contract.
 3. Test arguments containing quotes, `$`, backticks, semicolons, newlines,
    command substitutions, glob characters, and spaces.
@@ -287,25 +369,41 @@ upstream-repository work.
 2. Add integration tests with a real temporary Beads database and real `br`
    subprocesses for ready filtering, claim success, wrong-model rejection,
    reassignment, postcondition failure, and concurrent conflicts.
-3. Add a Gondolin integration lane that is skipped only when QEMU/KVM is
-   unavailable and emits an explicit infrastructure result.
-4. Add direct-vMPI parity tests using the same broker fixtures and expected
+3. Add an always-runnable fake-backend lane with deterministic fault injection
+   for startup hang, broker outage, lost response, checkpoint mismatch,
+   cancellation, partial merge, cleanup failure, and resource exhaustion.
+4. Add a Gondolin integration lane that is skipped only for an explicitly
+   diagnosed infrastructure prerequisite such as missing QEMU/KVM, missing
+   compatible guest assets, unwritable state storage, or insufficient resource
+   budget. Emit an explicit infrastructure result for every skip.
+5. Run the shared authorization/lifecycle contract suite against both fake and
+   live adapters where the prerequisite exists.
+6. Add direct-vMPI parity tests using the same broker fixtures and expected
    authorization outcomes.
-5. Add E2E scripts for GLM visibility, DeepSeek rejection, model switching,
+7. Add E2E scripts for GLM visibility, DeepSeek rejection, model switching,
    shell bypass blocking, RPC transport, session persistence, and cleanup.
-6. Emit structured step logs for every integration/E2E stage.
-7. Retain redacted guest logs, broker audit events, checkpoint metadata, and
+8. Emit structured step logs for every integration/E2E stage.
+9. Retain redacted guest logs, broker audit events, checkpoint metadata, and
    session manifests only on failure.
 
 ### Deliverables
 
 - Focused unit, integration, VMPI, and E2E test files.
+- A fault-injectable fake backend and a shared adapter contract suite.
 - Deterministic setup/teardown helpers.
 - Step-level JSON logs with correlation ID, backend, model ID, Beads operation,
   guest/host phase, timeout budget, and redacted result.
 - Metrics or counters for startup latency, broker failures, timeout counts,
   denied operations, stale checkpoints, merge failures, resource rejections,
   and cleanup failures.
+- Define these operational signals and thresholds:
+  - `run_finalized` absent after the parent deadline: incomplete-run alert;
+  - any leaked VM, broker listener, or lease after cleanup: high-severity
+    resource-leak alert;
+  - three startup or broker timeouts in five runs: degraded-backend alert;
+  - any stale/incompatible checkpoint use attempt: checkpoint-maintenance alert;
+  - any session merge conflict or failure: recovery-required alert;
+  - resource admission rejection above the configured ceiling: capacity alert.
 - Health/readiness checks and a runbook for infrastructure-unavailable,
   broker-outage, checkpoint-invalid, and cleanup-failure states.
 
@@ -316,6 +414,8 @@ upstream-repository work.
   classification.
 - Do not retain prompts, tokens, secrets, or unredacted guest output.
 - Test logs must make a failure reproducible without depending on timing luck.
+- Logs use stable event names and bounded fields; prompts, tokens, secrets,
+  filesystem contents, and raw guest output are never emitted.
 
 ### Acceptance criteria
 
@@ -327,23 +427,45 @@ upstream-repository work.
 - Monitoring detects missing broker events, stale checkpoints, retry
   exhaustion, session-merge failure, and resource-limit rejection.
 - Alert or health-check tests prove both failure and recovery behavior.
+- Tests verify event ordering, missing-terminal-event detection, alert firing,
+  alert recovery, redaction, and bounded artifact size.
 
 ## 9. Rollout, rollback, and next implementation slice
+
+### Required sequencing
+
+The implementation must proceed through these gates:
+
+1. Gate A: protocol lease semantics, lifecycle interfaces, fake backend, and
+   unit tests.
+2. Gate B: checkpoint generations, session merge transaction, timeout cleanup,
+   and deterministic fault matrix.
+3. Gate C: one live VMPI `ready` tracer on a host with all prerequisites.
+4. Gate D: direct-vMPI parity, security containment, claim reconciliation,
+   resource limits, and full E2E.
+
+Gates A and B must be runnable without KVM. Gates C and D may be classified as
+infrastructure-unavailable, but must not be reported as functionally complete
+without live evidence.
 
 ### Steps
 
 1. Keep the backend behind an explicit mode such as
    `PI_BEADS_GUARD_MODE=observe|warn|enforce` plus an explicit backend choice.
-2. Default model-driven sessions to `enforce` and require explicit audited
+2. Resolve backend choice exactly once before broker or VM startup. Persist the
+   chosen backend in the run context and audit event.
+3. Default model-driven sessions to `enforce` and require explicit audited
    overrides.
-3. Document QEMU/KVM prerequisites, memory/concurrency ceilings, checkpoint
+4. Document QEMU/KVM prerequisites, memory/concurrency ceilings, checkpoint
    rebuild, raw-TCP local-service review, session recovery, and explicit direct
    fallback.
-4. Ensure a VMPI failure never silently downgrades an enforce-mode session to
-   unrestricted direct execution.
-5. Start implementation with the smallest tracer: one ephemeral broker, one
+5. Ensure a VMPI failure never silently downgrades an enforce-mode session to
+   unrestricted direct execution. A direct fallback is a separate explicit
+   invocation with a new run ID and no automatic replay of claims or guest
+   state.
+6. Start implementation with the smallest tracer: one ephemeral broker, one
    generated extension/config, one `ready` request, and complete cleanup.
-6. Expand to claim, parity, session, checkpoint, resource, and full E2E lanes
+7. Expand to claim, parity, session, checkpoint, resource, and full E2E lanes
    only after the tracer is green or explicitly infrastructure-skipped.
 
 ### Deliverables
@@ -358,6 +480,10 @@ upstream-repository work.
 ### Constraints
 
 - No silent backend fallback.
+- `observe` and `warn` affect authorization reporting only; they do not broaden
+  VM mounts or network access.
+- Backend failure after startup cannot be recovered by switching transport in
+  the same run.
 - Rollback may not modify or invalidate Beads data.
 - No maintainer issue, discussion, PR, or upstream push is part of this plan.
 - Performance measurements are fixture-level smoke measurements, not
@@ -368,8 +494,14 @@ upstream-repository work.
 - Observe records decisions without mutation; warn records violations while
   permitting operations; enforce blocks mismatches.
 - Explicit fallback and rollback produce expected audit events.
+- A failed VMPI run produces no implicit direct run, no automatic claim retry,
+  and no duplicated session merge.
 - Checkpoint invalidation/rebuild leaves Beads state unchanged.
 - The tracer proves endpoint generation, authorization parity, cleanup, and
   capability expiry, or reports a named infrastructure block.
 - The final report lists every changed file, test/check result, scope boundary,
   and unresolved risk without claiming unrun checks passed.
+- A fake-backend result proves lifecycle and policy behavior only; it does not
+  prove Gondolin isolation or QEMU resource behavior.
+- The final report names the highest completed gate and separately reports any
+  unavailable live gate.

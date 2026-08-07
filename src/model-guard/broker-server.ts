@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto'
 import { createServer, type Server, type Socket } from 'node:net'
 import { BeadsBroker, BrokerError, type BrokerOptions } from './beads-broker.js'
 import { normalizeModelIdentity } from './model-identity.js'
@@ -21,6 +22,9 @@ export interface BrokerEndpoint {
   host: string
   port: number
   token: string
+  runId: string
+  leaseId: string
+  leaseExpiresAt: number
 }
 
 /**
@@ -29,8 +33,12 @@ export interface BrokerEndpoint {
  */
 export class BrokerServer {
   private readonly server: Server
-  private readonly token = newCapabilityToken()
   private readonly options: BrokerServerOptions
+  private token = newCapabilityToken()
+  private runId = randomUUID()
+  private leaseExpiresAt = 0
+  private active = false
+  private readonly requests = new Map<string, { fingerprint: string; response?: GuardResponse; pending?: Promise<GuardResponse> }>()
   private endpointValue: BrokerEndpoint | undefined
 
   constructor (options: BrokerServerOptions) {
@@ -41,6 +49,10 @@ export class BrokerServer {
   async listen (): Promise<BrokerEndpoint> {
     if (this.endpointValue != null) return this.endpointValue
     const host = this.options.host ?? '127.0.0.1'
+    this.token = newCapabilityToken()
+    this.runId = randomUUID()
+    this.leaseExpiresAt = Date.now() + (this.options.timeoutMs ?? 10_000) * 6
+    this.active = true
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error) => {
         this.server.off('listening', onListening)
@@ -56,11 +68,20 @@ export class BrokerServer {
     })
     const address = this.server.address()
     if (address == null || typeof address === 'string') throw new Error('broker did not receive a TCP address')
-    this.endpointValue = { host, port: address.port, token: this.token }
+    this.endpointValue = {
+      host,
+      port: address.port,
+      token: this.token,
+      runId: this.runId,
+      leaseId: this.runId,
+      leaseExpiresAt: this.leaseExpiresAt,
+    }
     return this.endpointValue
   }
 
   async close (): Promise<void> {
+    this.active = false
+    this.requests.clear()
     if (!this.server.listening) return
     await new Promise<void>((resolve, reject) => this.server.close(error => error == null ? resolve() : reject(error)))
     this.endpointValue = undefined
@@ -94,7 +115,7 @@ export class BrokerServer {
     try {
       const request = decodeFrame(line)
       requestId = request.requestId
-      const response = await this.dispatch(request)
+      const response = await this.dispatchOnce(request)
       socket.write(encodeFrame(response))
     } catch (error: unknown) {
       const response: GuardResponse = {
@@ -109,8 +130,28 @@ export class BrokerServer {
     }
   }
 
+  private async dispatchOnce (request: GuardRequest): Promise<GuardResponse> {
+    const fingerprint = createHash('sha256').update(JSON.stringify({
+      ...request,
+      token: undefined,
+    })).digest('hex')
+    const previous = this.requests.get(request.requestId)
+    if (previous != null) {
+      if (previous.fingerprint !== fingerprint) return this.error(request, 'REQUEST_ID_REUSED', 'request ID was reused with a different payload')
+      if (previous.response != null) return previous.response
+      return await previous.pending!
+    }
+    const pending = this.dispatch(request)
+    this.requests.set(request.requestId, { fingerprint, pending })
+    const response = await pending
+    this.requests.set(request.requestId, { fingerprint, response })
+    return response
+  }
+
   private async dispatch (request: GuardRequest): Promise<GuardResponse> {
-    if (request.token !== this.token) return this.error(request, 'UNAUTHORIZED', 'invalid capability')
+    if (!this.active || request.token !== this.token) return this.error(request, 'UNAUTHORIZED', 'invalid capability')
+    if (request.runId !== this.runId || request.leaseId !== this.runId) return this.error(request, 'LEASE_INVALID', 'lease is not valid for this run')
+    if (request.leaseExpiresAt !== this.leaseExpiresAt || Date.now() >= this.leaseExpiresAt) return this.error(request, 'LEASE_EXPIRED', 'lease has expired')
     const expected = normalizeModelIdentity(this.options.model())
     const supplied = normalizeModelIdentity(request.model)
     if (supplied !== expected) return this.error(request, 'MODEL_NOT_SUPPORTED', 'model is not authorized for this run')

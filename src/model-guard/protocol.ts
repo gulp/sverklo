@@ -7,6 +7,9 @@ export type GuardOperation = 'ready' | 'status' | 'claim'
 
 export interface GuardRequest {
   version: typeof GUARD_PROTOCOL_VERSION
+  runId: string
+  leaseId: string
+  leaseExpiresAt: number
   requestId: string
   token: string
   model: unknown
@@ -39,6 +42,9 @@ export function decodeFrame (line: string): GuardRequest {
   if (Buffer.byteLength(line, 'utf8') > MAX_FRAME_BYTES) throw new Error('guard frame exceeds maximum size')
   const value: unknown = JSON.parse(line)
   if (!isRecord(value) || value.version !== GUARD_PROTOCOL_VERSION ||
+      typeof value.runId !== 'string' || value.runId.length === 0 || value.runId.length > 128 ||
+      typeof value.leaseId !== 'string' || value.leaseId.length === 0 || value.leaseId.length > 128 ||
+      typeof value.leaseExpiresAt !== 'number' || !Number.isSafeInteger(value.leaseExpiresAt) || value.leaseExpiresAt <= 0 ||
       typeof value.requestId !== 'string' || value.requestId.length === 0 || value.requestId.length > 128 ||
       typeof value.token !== 'string' || value.token.length === 0 || value.token.length > 256 ||
       (value.operation !== 'ready' && value.operation !== 'status' && value.operation !== 'claim')) {

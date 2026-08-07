@@ -6,6 +6,9 @@ export interface BrokerClientOptions {
   host: string
   port: number
   token: string
+  runId: string
+  leaseId: string
+  leaseExpiresAt: number
   timeoutMs?: number
 }
 
@@ -17,6 +20,9 @@ export class BrokerClient {
     const requestId = randomUUID()
     const frame = encodeFrame({
       version: GUARD_PROTOCOL_VERSION,
+      runId: this.options.runId,
+      leaseId: this.options.leaseId,
+      leaseExpiresAt: this.options.leaseExpiresAt,
       requestId,
       token: this.options.token,
       model,
