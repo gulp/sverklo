@@ -38,18 +38,21 @@ describe('VmpiRun', () => {
       expect(run.guestConfig?.network.localServices[0].hostname).toMatch(/\.local$/)
       expect(run.guestConfig?.mounts.some(mount => mount.guest === '/workspace')).toBe(true)
       expect(backend.configured?.guestMounts['/root/.pi/agent/extensions']).toBe(extensionDirectory)
-      expect(backend.configured?.tcpHosts[run.guestConfig!.network.localServices[0].hostname]).toMatch(/^127\.0\.0\.1:\d+$/)
+      const service = run.guestConfig!.network.localServices[0]
+      expect(backend.configured?.tcpHosts[`${service.hostname}:${service.port}`]).toMatch(/^127\.0\.0\.1:\d+$/)
       expect(existsSync(join(dir, 'workspace-export', '.beads'))).toBe(false)
       expect(readFileSync(join(extensionDirectory, 'model-guard.mjs'), 'utf8')).toContain('MODEL_NOT_SUPPORTED')
       const ready = await run.client().request('ready', { id: 'glm-5.2' }) as { eligible: Array<{ id: string }> }
       expect(ready.eligible.map(item => item.id)).toContain(bead.id)
       await run.executeArgv(['$(touch', '/tmp/should-not-run)', 'a b'])
       expect(backend.commands).toEqual([['$(touch', '/tmp/should-not-run)', 'a b']])
+      await expect(run.execute({ argv: ['--version'] })).resolves.toMatchObject({ outcome: 'completed', exitCode: 0 })
       await run.commit()
       expect(run.state).toBe('committed')
       expect(existsSync(join(dir, 'workspace-export'))).toBe(false)
       expect(backend.stops).toEqual([false])
       expect(run.result).toMatchObject({ outcome: 'committed', event_count: 7 })
+      await expect(run.stop('graceful')).resolves.toEqual({ mode: 'graceful', leaked: false })
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

@@ -8,6 +8,7 @@ import type { Backend } from './backend.js'
 import { normalizeModelIdentity } from './model-identity.js'
 import { EventRecorder, type RunResult } from './event-recorder.js'
 import { WorkspacePolicy, type WorkspaceExport } from './workspace-policy.js'
+import type { CleanupResult, GuestCommand, GuestCommandResult, GuestRun } from './guest-run.js'
 
 export interface VmpiRunOptions {
   dbPath: string
@@ -24,7 +25,7 @@ export interface VmpiRunOptions {
 }
 
 /** Host-owned composition of broker, lifecycle, resources, and guest config. */
-export class VmpiRun {
+export class VmpiRun implements GuestRun {
   private readonly broker: BrokerServer
   private readonly controller: RunController
   private readonly recorder: EventRecorder
@@ -85,12 +86,34 @@ export class VmpiRun {
   get result (): RunResult { return this.recorder.result(this.state === 'committed' ? 'committed' : this.state === 'failed' ? 'failed' : 'incomplete') }
 
   async start (): Promise<void> { await this.controller.start() }
+  async execute (request: GuestCommand): Promise<GuestCommandResult> {
+    try {
+      const result = await this.executeArgv(request.argv, { signal: request.signal, timeoutMs: request.timeoutMs })
+      return {
+        outcome: result.signal == null && result.exitCode === 0 ? 'completed' : 'vm_failed',
+        exitCode: result.exitCode,
+        ...(result.signal == null ? {} : { signal: result.signal }),
+        stdout: result.stdout,
+        stderr: result.stderr,
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const outcome = message.includes('TIMEOUT') ? 'timed_out' : message.includes('CANCEL') || request.signal?.aborted ? 'cancelled' : message.includes('QUOTA_EXCEEDED') ? 'quota_exceeded' : 'vm_failed'
+      await this.fail(error)
+      return { outcome, stdout: '', stderr: '' }
+    }
+  }
   async executeArgv (argv: readonly string[], options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<{ exitCode: number; stdout: string; stderr: string; signal?: number }> {
     if (this.state !== 'active') throw new Error('VMPI_RUN_NOT_ACTIVE')
     return await this.options.backend.executeArgv(argv, options)
   }
   async commit (): Promise<void> { await this.controller.commit() }
   async fail (error: unknown): Promise<void> { await this.controller.fail(error) }
+  async stop (mode: 'graceful' | 'force'): Promise<CleanupResult> {
+    if (this.state === 'active' && mode === 'graceful') await this.commit()
+    else if (this.state !== 'committed' && this.state !== 'failed') await this.fail(new Error('VMPI_RUN_FORCED_STOP'))
+    return { mode, leaked: false }
+  }
 
   /** Host-side probe used by parity tests; the guest uses the same protocol. */
   client (): BrokerClient {
