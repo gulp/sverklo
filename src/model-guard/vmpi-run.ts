@@ -61,7 +61,7 @@ export class VmpiRun {
           this.config = buildVmpiConfig(guestBroker, options.extensionDirectory, this.workspaceExport?.root)
           options.backend.configure?.({
             guestMounts: Object.fromEntries(this.config.mounts.map(mount => [mount.guest, mount.host])),
-            tcpHosts: Object.fromEntries(this.config.network.localServices.map(service => [service.hostname, `127.0.0.1:${service.port}`])),
+            tcpHosts: Object.fromEntries(this.config.network.localServices.map(service => [`${service.hostname}:${service.port}`, `127.0.0.1:${service.port}`])),
           })
         },
         start: async () => { await options.backend.prepare(); await options.backend.start() },
@@ -85,9 +85,9 @@ export class VmpiRun {
   get result (): RunResult { return this.recorder.result(this.state === 'committed' ? 'committed' : this.state === 'failed' ? 'failed' : 'incomplete') }
 
   async start (): Promise<void> { await this.controller.start() }
-  async executeArgv (argv: readonly string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  async executeArgv (argv: readonly string[], options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<{ exitCode: number; stdout: string; stderr: string; signal?: number }> {
     if (this.state !== 'active') throw new Error('VMPI_RUN_NOT_ACTIVE')
-    return await this.options.backend.executeArgv(argv)
+    return await this.options.backend.executeArgv(argv, options)
   }
   async commit (): Promise<void> { await this.controller.commit() }
   async fail (error: unknown): Promise<void> { await this.controller.fail(error) }

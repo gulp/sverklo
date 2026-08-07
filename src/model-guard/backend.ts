@@ -2,7 +2,7 @@ export interface Backend {
   configure? (config: { guestMounts: Readonly<Record<string, string>>; tcpHosts: Readonly<Record<string, string>> }): void
   prepare (): Promise<void>
   start (): Promise<void>
-  executeArgv (argv: readonly string[]): Promise<{ exitCode: number; stdout: string; stderr: string }>
+  executeArgv (argv: readonly string[], options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<{ exitCode: number; stdout: string; stderr: string; signal?: number }>
   stop (force: boolean): Promise<void>
 }
 

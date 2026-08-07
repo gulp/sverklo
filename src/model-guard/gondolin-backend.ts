@@ -2,14 +2,17 @@ import { RuntimeArtifactStore, type PreparedRuntimeArtifact, type RuntimeArtifac
 import type { Backend } from './backend.js'
 import type { RunQuotas } from './run-quotas.js'
 
+import type { ExecProcess, ExecOptions } from '@earendil-works/gondolin'
+
 export interface GondolinCommandResult {
   exitCode: number
   stdout: string
   stderr: string
+  signal?: number
 }
 
 export interface GondolinVm {
-  shell (options: { command: readonly string[]; cwd: string; attach: false; signal?: AbortSignal }): Promise<GondolinCommandResult>
+  exec (command: readonly string[], options: ExecOptions): ExecProcess
   close (): Promise<void>
 }
 
@@ -73,13 +76,55 @@ export class GondolinBackend implements Backend {
     })
   }
 
-  async executeArgv (argv: readonly string[]): Promise<GondolinCommandResult> {
+  async executeArgv (argv: readonly string[], options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<GondolinCommandResult> {
     if (this.vm == null) throw new Error('GONDOLIN_NOT_STARTED: VM is not active')
+    const vm = this.vm
     if (argv.length === 0 || argv.some(argument => typeof argument !== 'string')) throw new Error('GONDOLIN_INVALID: argv must be non-empty strings')
-    const result = await this.vm.shell({ command: ['/usr/bin/pi', ...argv], cwd: '/workspace', attach: false })
-    this.options.quotas?.consume('stdoutBytes', Buffer.byteLength(result.stdout, 'utf8'))
-    this.options.quotas?.consume('stderrBytes', Buffer.byteLength(result.stderr, 'utf8'))
-    return result
+    const controller = new AbortController()
+    const onAbort = () => controller.abort()
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+    let rejectTimeout: ((error: Error) => void) | undefined
+    const timeout = options.timeoutMs == null
+      ? undefined
+      : new Promise<never>((_, reject) => { rejectTimeout = reject })
+    const timer = options.timeoutMs == null ? undefined : setTimeout(() => {
+      controller.abort()
+      rejectTimeout?.(new Error('GONDOLIN_COMMAND_TIMEOUT'))
+    }, options.timeoutMs)
+    const process = vm.exec(['/usr/bin/pi', ...argv], {
+      cwd: '/workspace', stdin: true, pty: true, stdout: 'pipe', stderr: 'pipe',
+      signal: controller.signal, windowBytes: 64 * 1024,
+    })
+    let stdout = ''
+    let stderr = ''
+    try {
+      const execution = (async () => {
+        for await (const chunk of process.output()) {
+          const bytes = Buffer.byteLength(chunk.data)
+          const stream = chunk.stream === 'stdout' ? 'stdoutBytes' : 'stderrBytes'
+          this.options.quotas?.consume(stream, bytes)
+          if (chunk.stream === 'stdout') stdout += chunk.text
+          else stderr += chunk.text
+        }
+        return await process
+      })()
+      const result = timeout == null ? await execution : await Promise.race([execution, timeout])
+      return { exitCode: result.exitCode, stdout, stderr, ...(result.signal == null ? {} : { signal: result.signal }) }
+    } catch (error) {
+      controller.abort()
+      this.vm = undefined
+      await this.vmClose(vm).catch(() => {})
+      throw error
+    } finally {
+      options.signal?.removeEventListener('abort', onAbort)
+      if (timer != null) clearTimeout(timer)
+    }
+  }
+
+  private async vmClose (vm: GondolinVm): Promise<void> {
+    if (this.stopping != null) return await this.stopping
+    this.stopping = vm.close()
+    try { await this.stopping } finally { this.stopping = undefined }
   }
 
   async stop (force: boolean): Promise<void> {

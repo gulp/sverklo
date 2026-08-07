@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { GondolinBackend, type GondolinVm } from './gondolin-backend.js'
 import { RuntimeArtifactStore, type RuntimeArtifactManifest } from './runtime-artifact-store.js'
 import { createHash } from 'node:crypto'
+import { RunQuotas } from './run-quotas.js'
 
 const payload = Buffer.from('artifact')
 const manifest: RuntimeArtifactManifest = {
@@ -22,9 +23,12 @@ describe('GondolinBackend', () => {
     const commands: string[][] = []
     let closed = 0
     const vm: GondolinVm = {
-      shell: async options => {
-        commands.push(options.command)
-        return { exitCode: 0, stdout: 'ok', stderr: '' }
+      exec: (command, _options) => {
+        commands.push([...command])
+        return {
+          output: async function * () { yield { stream: 'stdout' as const, data: Buffer.from('ok'), text: 'ok' } },
+          then: (resolve: (value: { exitCode: number; stdout: string; stderr: string }) => unknown) => Promise.resolve(resolve({ exitCode: 0, stdout: 'ok', stderr: '' })),
+        } as never
       },
       close: async () => { closed += 1 },
     }
@@ -61,9 +65,36 @@ describe('GondolinBackend', () => {
         workspacePath: join(dir, 'workspace'),
         memoryMiB: 512,
         cpuCount: 1,
-        createVm: async () => ({ shell: async () => ({ exitCode: 0, stdout: '', stderr: '' }), close: async () => {} }),
+        createVm: async () => ({ exec: () => ({ output: async function * () {}, then: () => Promise.resolve({ exitCode: 0, stdout: '', stderr: '' }) } as never), close: async () => {} }),
       })
       await expect(backend.start()).rejects.toThrow('GONDOLIN_NOT_PREPARED')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('force-closes the VM when streamed output exceeds quota', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sverklo-gondolin-'))
+    let closed = 0
+    try {
+      const backend = new GondolinBackend({
+        artifactStore: new RuntimeArtifactStore(join(dir, 'artifacts')),
+        artifactManifest: manifest,
+        buildArtifact: async root => { await writeFile(join(root, 'bundle.tgz'), payload) },
+        checkpointPath: join(dir, 'checkpoint.qcow2'), workspacePath: join(dir, 'workspace'), memoryMiB: 512, cpuCount: 1,
+        quotas: new RunQuotas({ stdoutBytes: 1, stderrBytes: 1, workspaceFiles: 1, workspaceBytes: 1, artifactBytes: 1 }),
+        createVm: async () => ({
+          exec: () => ({
+            output: async function * () { yield { stream: 'stdout' as const, data: Buffer.from('too large'), text: 'too large' } },
+            then: () => Promise.resolve({ exitCode: 0, stdout: '', stderr: '' }),
+          } as never),
+          close: async () => { closed += 1 },
+        }),
+      })
+      await backend.prepare()
+      await backend.start()
+      await expect(backend.executeArgv(['--version'])).rejects.toThrow('QUOTA_EXCEEDED')
+      expect(closed).toBe(1)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
