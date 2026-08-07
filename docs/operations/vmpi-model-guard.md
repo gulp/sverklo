@@ -7,6 +7,8 @@ the following:
 
 - readable and writable `/dev/kvm`;
 - QEMU `qemu-system-x86_64` on `PATH`;
+- working `qemu-img` storage operations, including sufficient locked memory
+  for its io_uring initialization;
 - pinned Pi/extension runtime artifacts and compatible Gondolin guest assets;
 - a writable VMPI state directory with enough disk space for one checkpoint;
 - enough memory for the configured VM budget and one concurrent VM by default.

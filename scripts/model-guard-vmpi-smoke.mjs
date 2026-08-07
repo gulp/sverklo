@@ -39,6 +39,20 @@ async function main () {
   }
 
   try {
+    const qemuImgCommand = process.env.QEMU_IMG_COMMAND ?? 'qemu-img'
+    const qemuImg = await execFileAsync(qemuImgCommand, ['--version'], {
+      timeout: Number(process.env.VMPI_STATUS_TIMEOUT_MS ?? 10_000),
+      maxBuffer: 1024 * 1024,
+    })
+    event('prerequisite.qemu-img', 'ok', { command: qemuImgCommand, output: qemuImg.stdout.trim().split('\n')[0] })
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    const reasonCode = detail.includes('io_uring') || detail.includes('locked') ? 'QEMU_STORAGE_UNAVAILABLE' : 'QEMU_IMG_UNAVAILABLE'
+    event('prerequisite.qemu-img', 'infrastructure_unavailable', { reason_code: reasonCode, message: detail })
+    failures.push(reasonCode)
+  }
+
+  try {
     await import('@earendil-works/gondolin')
     event('prerequisite.gondolin', 'ok', { package: '@earendil-works/gondolin' })
   } catch (error) {

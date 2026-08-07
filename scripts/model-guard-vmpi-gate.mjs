@@ -2,6 +2,7 @@
 
 import { cp, readFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 
 const correlationId = `vmpi-gate-${randomUUID()}`
 const event = (step, result, details = {}) => console.log(JSON.stringify({ correlation_id: correlationId, step, result, ...details }))
@@ -12,6 +13,16 @@ if (missing.length > 0) {
   event('gate.config', 'infrastructure_unavailable', { reason_code: 'GATE_CONFIG_UNAVAILABLE', missing })
   process.exitCode = 3
 } else {
+  try {
+    execFileSync(process.env.QEMU_IMG_COMMAND ?? 'qemu-img', ['--version'], { stdio: 'ignore' })
+  } catch (error) {
+    const message = error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200)
+    event('gate.qemu-img', 'infrastructure_unavailable', { reason_code: 'QEMU_STORAGE_UNAVAILABLE', message })
+    process.exitCode = 3
+  }
+}
+
+if (missing.length === 0 && process.exitCode !== 3) {
   const { GondolinBackend } = await import('../dist/src/model-guard/gondolin-backend.js')
   const { createGondolinVmFactory } = await import('../dist/src/model-guard/gondolin-factory.js')
   const { ResourceAdmission } = await import('../dist/src/model-guard/resource-admission.js')
@@ -54,7 +65,8 @@ if (missing.length > 0) {
     event('gate.summary', 'ok', { gate: process.env.VMPI_GATE_MODE === 'parity' ? 'D' : 'C' })
   } catch (error) {
     await run.stop('force').catch(() => {})
-    event('gate.summary', 'failed', { reason_code: error instanceof Error ? error.message.split(':', 1)[0] : 'GATE_FAILED' })
+    const message = error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200)
+    event('gate.summary', 'failed', { reason_code: message.split(':', 1)[0], message })
     process.exitCode = 1
   }
 }
