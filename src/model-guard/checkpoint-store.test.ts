@@ -9,6 +9,7 @@ const metadata: GuardCheckpointMetadata = {
   piVersion: 'pi-1',
   extensionFingerprint: 'ext-1',
   guestPackageFingerprint: 'pkg-1',
+  runtimeArtifactManifestHash: 'artifact-1',
   guardVersion: 'guard-1',
   backendPolicy: 'deny-all',
   gondolinAssetId: 'asset-1',

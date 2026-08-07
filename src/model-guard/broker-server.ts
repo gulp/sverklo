@@ -16,6 +16,10 @@ export interface BrokerServerOptions extends Omit<BrokerOptions, 'model'> {
   /** Host-side source of truth for the currently authorized model. */
   model: () => unknown
   host?: string
+  maxConnections?: number
+  maxInFlight?: number
+  maxRequestsPerSecond?: number
+  maxRetainedRequests?: number
 }
 
 export interface BrokerEndpoint {
@@ -39,10 +43,22 @@ export class BrokerServer {
   private leaseExpiresAt = 0
   private active = false
   private readonly requests = new Map<string, { fingerprint: string; response?: GuardResponse; pending?: Promise<GuardResponse> }>()
+  private activeConnections = 0
+  private inFlight = 0
+  private requestWindowStarted = 0
+  private requestWindowCount = 0
   private endpointValue: BrokerEndpoint | undefined
 
   constructor (options: BrokerServerOptions) {
     this.options = options
+    for (const [name, value] of Object.entries({
+      maxConnections: options.maxConnections,
+      maxInFlight: options.maxInFlight,
+      maxRequestsPerSecond: options.maxRequestsPerSecond,
+      maxRetainedRequests: options.maxRetainedRequests,
+    })) {
+      if (value != null && (!Number.isInteger(value) || value < 1)) throw new RangeError(`${name} must be a positive integer`)
+    }
     this.server = createServer(socket => this.handleSocket(socket))
   }
 
@@ -88,6 +104,13 @@ export class BrokerServer {
   }
 
   private handleSocket (socket: Socket): void {
+    const maxConnections = this.options.maxConnections ?? 16
+    if (this.activeConnections >= maxConnections) {
+      socket.destroy()
+      return
+    }
+    this.activeConnections += 1
+    socket.once('close', () => { this.activeConnections -= 1 })
     let buffered = ''
     let frameBytes = 0
     socket.setTimeout(this.options.timeoutMs ?? 10_000, () => socket.destroy())
@@ -112,9 +135,16 @@ export class BrokerServer {
 
   private async handleFrame (socket: Socket, line: string): Promise<void> {
     let requestId = 'unknown'
+    let admitted = false
     try {
       const request = decodeFrame(line)
       requestId = request.requestId
+      const quotaError = this.admitRequest()
+      if (quotaError != null) {
+        socket.write(encodeFrame(this.error(request, 'QUOTA_EXCEEDED', quotaError)))
+        return
+      }
+      admitted = true
       const response = await this.dispatchOnce(request)
       socket.write(encodeFrame(response))
     } catch (error: unknown) {
@@ -127,7 +157,24 @@ export class BrokerServer {
           : { code: 'INVALID_REQUEST', message: error instanceof Error ? error.message : 'invalid request' },
       }
       socket.write(encodeFrame(response))
+    } finally {
+      if (admitted) this.inFlight -= 1
     }
+  }
+
+  private admitRequest (): string | undefined {
+    const maxInFlight = this.options.maxInFlight ?? 16
+    if (this.inFlight >= maxInFlight) return 'broker in-flight request limit exceeded'
+    const now = Date.now()
+    if (now - this.requestWindowStarted >= 1_000) {
+      this.requestWindowStarted = now
+      this.requestWindowCount = 0
+    }
+    const maxRequests = this.options.maxRequestsPerSecond ?? 64
+    if (this.requestWindowCount >= maxRequests) return 'broker request-rate limit exceeded'
+    this.inFlight += 1
+    this.requestWindowCount += 1
+    return undefined
   }
 
   private async dispatchOnce (request: GuardRequest): Promise<GuardResponse> {
@@ -145,6 +192,12 @@ export class BrokerServer {
     this.requests.set(request.requestId, { fingerprint, pending })
     const response = await pending
     this.requests.set(request.requestId, { fingerprint, response })
+    const maxRetained = this.options.maxRetainedRequests ?? 1_024
+    while (this.requests.size > maxRetained) {
+      const oldest = this.requests.keys().next().value
+      if (typeof oldest !== 'string') break
+      this.requests.delete(oldest)
+    }
     return response
   }
 

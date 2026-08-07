@@ -18,15 +18,18 @@ export interface VmpiConfigDocument {
   mounts: Array<{ host: string; guest: string }>
 }
 
-export function buildVmpiConfig (broker: VmpiBrokerConfig, extensionHostDirectory: string): VmpiConfigDocument {
+export function buildVmpiConfig (broker: VmpiBrokerConfig, extensionHostDirectory: string, workspaceHostDirectory?: string): VmpiConfigDocument {
   validateBrokerConfig(broker)
   if (!extensionHostDirectory.startsWith('/')) throw new Error('VMPI_INVALID: extension host directory must be absolute')
+  if (workspaceHostDirectory != null && !workspaceHostDirectory.startsWith('/')) throw new Error('VMPI_INVALID: workspace host directory must be absolute')
+  const mounts: VmpiConfigDocument['mounts'] = [{ host: extensionHostDirectory, guest: '/root/.pi/agent/extensions' }]
+  if (workspaceHostDirectory != null) mounts.push({ host: workspaceHostDirectory, guest: '/workspace' })
   return {
     network: {
       policy: 'deny-all',
       localServices: [{ hostname: broker.host, port: broker.port }],
     },
-      mounts: [{ host: extensionHostDirectory, guest: '/root/.pi/agent/extensions' }],
+      mounts,
   }
 }
 

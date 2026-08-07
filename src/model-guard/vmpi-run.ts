@@ -7,6 +7,7 @@ import { RunController } from './run-controller.js'
 import type { Backend } from './backend.js'
 import { normalizeModelIdentity } from './model-identity.js'
 import { EventRecorder, type RunResult } from './event-recorder.js'
+import { WorkspacePolicy, type WorkspaceExport } from './workspace-policy.js'
 
 export interface VmpiRunOptions {
   dbPath: string
@@ -16,6 +17,7 @@ export interface VmpiRunOptions {
   cpuCount: number
   resourceAdmission: ResourceAdmission
   backend: Backend
+  workspace?: WorkspacePolicy
   events?: EventRecorder
   deadlineMs?: number
   now?: () => number
@@ -30,6 +32,7 @@ export class VmpiRun {
   private endpoint: BrokerEndpoint | undefined
   private config: VmpiConfigDocument | undefined
   private resourceLease: ResourceLease | undefined
+  private workspaceExport: WorkspaceExport | undefined
 
   constructor (private readonly options: VmpiRunOptions) {
     this.recorder = options.events ?? new EventRecorder()
@@ -46,6 +49,7 @@ export class VmpiRun {
       environment: {
         prepare: async () => {
           this.resourceLease = options.resourceAdmission.acquire(options.memoryMiB, options.cpuCount)
+          this.workspaceExport = await options.workspace?.createExport()
           await mkdir(options.extensionDirectory, { recursive: true })
           if (this.endpoint == null) throw new Error('VMPI_BROKER_NOT_READY')
           const guestBroker = {
@@ -54,7 +58,11 @@ export class VmpiRun {
             modelId: normalizeModelIdentity(options.model()),
           }
           await writeFile(`${options.extensionDirectory}/model-guard.mjs`, buildGuestExtension(guestBroker), { flag: 'wx' })
-          this.config = buildVmpiConfig(guestBroker, options.extensionDirectory)
+          this.config = buildVmpiConfig(guestBroker, options.extensionDirectory, this.workspaceExport?.root)
+          options.backend.configure?.({
+            guestMounts: Object.fromEntries(this.config.mounts.map(mount => [mount.guest, mount.host])),
+            tcpHosts: Object.fromEntries(this.config.network.localServices.map(service => [service.hostname, `127.0.0.1:${service.port}`])),
+          })
         },
         start: async () => { await options.backend.prepare(); await options.backend.start() },
         stop: async force => {
@@ -62,6 +70,8 @@ export class VmpiRun {
             this.resourceLease?.release()
             this.resourceLease = undefined
             await rm(options.extensionDirectory, { recursive: true, force: true })
+            await options.workspace?.cleanup()
+            this.workspaceExport = undefined
           }
         },
       },
@@ -75,6 +85,10 @@ export class VmpiRun {
   get result (): RunResult { return this.recorder.result(this.state === 'committed' ? 'committed' : this.state === 'failed' ? 'failed' : 'incomplete') }
 
   async start (): Promise<void> { await this.controller.start() }
+  async executeArgv (argv: readonly string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    if (this.state !== 'active') throw new Error('VMPI_RUN_NOT_ACTIVE')
+    return await this.options.backend.executeArgv(argv)
+  }
   async commit (): Promise<void> { await this.controller.commit() }
   async fail (error: unknown): Promise<void> { await this.controller.fail(error) }
 

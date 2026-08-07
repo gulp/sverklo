@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 
 export interface SessionChange {
@@ -42,9 +42,11 @@ export class SessionStore {
       } catch { /* not committed yet */ }
       const stageDir = join(this.stateDir, `.${generation}-${randomUUID()}`)
       const entries: SessionMergeManifest['entries'] = []
+      const originals = new Map<string, boolean>()
       try {
         await mkdir(stageDir, { recursive: true })
         for (const change of changes) {
+          await assertSafeParents(this.hostDir, change.relativePath)
           const path = safePath(this.hostDir, change.relativePath)
           const current = await readFile(path).catch(error => (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : Promise.reject(error))
           const currentHash = current == null ? null : digest(current)
@@ -54,13 +56,34 @@ export class SessionStore {
           const staged = join(stageDir, change.relativePath)
           await mkdir(dirname(staged), { recursive: true })
           await writeFile(staged, result, { flag: 'wx' })
+          originals.set(change.relativePath, current != null)
           entries.push({ relativePath: change.relativePath, operation: change.operation, originalSha256: change.originalSha256, guestSha256: digest(change.guestContent), resultSha256: digest(result) })
         }
+        const published: string[] = []
+        const backupDir = join(stageDir, '.originals')
         for (const entry of entries) {
           const staged = join(stageDir, entry.relativePath)
           const target = safePath(this.hostDir, entry.relativePath)
+          await assertSafeParents(this.hostDir, entry.relativePath)
           await mkdir(dirname(target), { recursive: true })
-          await rename(staged, target)
+          if (originals.get(entry.relativePath)) {
+            const backup = join(backupDir, entry.relativePath)
+            await mkdir(dirname(backup), { recursive: true })
+            await rename(target, backup)
+          }
+          try {
+            await rename(staged, target)
+            published.push(entry.relativePath)
+          } catch (error) {
+            // Restore every path touched so a failed multi-file merge does
+            // not leave a partially published host session.
+            for (const relativePath of [...published, entry.relativePath].reverse()) {
+              await rm(safePath(this.hostDir, relativePath), { force: true }).catch(() => {})
+              const backup = join(backupDir, relativePath)
+              await rename(backup, safePath(this.hostDir, relativePath)).catch(() => {})
+            }
+            throw error
+          }
         }
         const manifest: SessionMergeManifest = { schemaVersion: 1, generation, entries, committedAt: new Date().toISOString() }
         await writeFile(committedPath, JSON.stringify(manifest) + '\n', { flag: 'wx' })
@@ -99,6 +122,22 @@ function safePath (root: string, child: string): string {
   const full = resolve(root, child)
   if (full !== resolve(root) && !full.startsWith(resolve(root) + sep)) throw new Error('SESSION_INVALID: path escapes session directory')
   return full
+}
+
+async function assertSafeParents (root: string, child: string): Promise<void> {
+  const full = safePath(root, child)
+  const relativePath = relative(resolve(root), full)
+  const components = relativePath.split(sep).slice(0, -1)
+  let current = resolve(root)
+  for (const component of components) {
+    current = join(current, component)
+    try {
+      if ((await lstat(current)).isSymbolicLink()) throw new Error(`SESSION_INVALID: symlink parent is not allowed (${child})`)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      break
+    }
+  }
 }
 
 function digest (value: Buffer): string {

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { connect } from 'node:net'
-import { decodeResponse, encodeFrame, GUARD_PROTOCOL_VERSION, type GuardResponse } from './protocol.js'
+import { decodeResponse, encodeFrame, GUARD_PROTOCOL_VERSION, MAX_FRAME_BYTES, type GuardResponse } from './protocol.js'
 
 export interface BrokerClientOptions {
   host: string
@@ -54,6 +54,10 @@ export class BrokerClient {
       socket.once('error', error => finish(error))
       socket.on('data', (chunk: string) => {
         buffered += chunk
+        if (Buffer.byteLength(buffered, 'utf8') > MAX_FRAME_BYTES) {
+          finish(new Error('BROKER_PROTOCOL: response frame exceeds maximum size'))
+          return
+        }
         const newline = buffered.indexOf('\n')
         if (newline < 0) return
         try {

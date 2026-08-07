@@ -583,7 +583,73 @@ Six formats: `markdown`, `html`, `json`, `sarif`, `csv`, `badges`. Pair with `im
 
 ## CLI tools
 
-Sverklo ships a CLI for CI and local use: `sverklo review --ci --fail-on high` for risk-scored diff review (auto-detects PR ref in GitHub Actions), `sverklo audit` for codebase health reports, and a [GitHub Action](./action) that posts review comments on PRs. Run `sverklo audit-prompt` or `sverklo review-prompt` to get battle-tested workflow prompts you can paste into any agent.
+Sverklo ships a CLI for local use and CI. Run `sverklo --help` or
+`sverklo <command> --help` for the authoritative help text. The current
+command surface is:
+
+| Command | Purpose and options |
+| --- | --- |
+| `init` / `setup` / `install` | Configure MCP and agent instructions; `init` supports `--dry-run` and `--global`. `setup` accepts `--global` for global MCP setup. |
+| `doctor` | Diagnose MCP setup and agent handshake problems. |
+| `prove` | No-write repository proof; `--no-write`, `--guided`, `--markdown`, `--receipt`, `--format text\|plain\|markdown`. |
+| `audit` | Codebase health report; `--format markdown\|html\|json\|graph\|arch\|obsidian`, `--output PATH`, `--open`, `--badge`, `--publish`. |
+| `audit-diff` | Incremental cycle/fan-in gate; `--against REF`, `--fan-in-threshold N`, `--format human\|json`, `--show-existing`, `--verbose`. Exit 1 indicates a regression. |
+| `review` | Risk-scored diff review; `--ref REF`, `--ci`, `--format markdown\|json`, `--max-files N`, `--fail-on low\|medium\|high`. |
+| `wiki` | Generate a Markdown or HTML wiki; `--output DIR`, `--format markdown\|html`. |
+| `resources` | Display bounded-runtime diagnostics; `--json` emits machine-readable output. |
+| `register` / `unregister` / `list` | Manage the global repository registry; `unregister` accepts a name or `--by-path ABS_PATH`. |
+| `workspace` | Manage cross-repository workspaces (`create`, `list`, `index`, `add`, `remove`, and workspace memory commands). |
+| `ui` / `dashboard` | Open the local web dashboard; accepts an optional project path. |
+| `wakeup` / `digest` / `history` / `activity` | Print compressed context, project change summaries, audit trends, or activity records. `digest` supports `--since` and `--format`; `history` and `activity` support their command-specific display options. |
+| `memory` | Manage project memory (`show`, `edit`, `import`, `export`) and workspace memory. |
+| `concept-index` / `enrich-symbols` / `enrich-patterns` | Run optional Ollama-backed enrichment. Options include `--model`, `--base-url`, `--force`; symbol/pattern enrichment also accepts `--top`, and patterns accepts `--min-conf`. |
+| `marketing` | Local-only campaign workflow: `init --account HANDLE`, `run-cycle`, `decide`, and `status`; shared options include `--workspace` and `--format text\|json`. It does not post, scrape, message, like, repost, follow, or mutate profiles. |
+| `grammars` | Manage opt-in tree-sitter grammars (`install`). |
+| `weights` | Inspect `.sverklo.yaml` weighting; `weights explain PATH`. |
+| `audit-prompt` / `review-prompt` | Print ready-to-paste agent prompts. |
+| `bench` / `benchmark` | Run reproducible benchmark suites. |
+| `profile` | Inspect or suggest tool profiles; `suggest [PATH] [--days N]` and `list`. |
+| `trace` | Show recent traces when `SVERKLO_TRACE=1`. |
+| `receipt` | Show recent Claude token-spend receipts; `--since`, `--format plain\|json`. |
+| `telemetry` | Manage opt-in telemetry (`status`, `enable`, `disable`). |
+| `prune` | Review or compact memory; supports its own `--help` and dry-run controls. |
+
+The package scripts cover development and operational checks:
+
+```bash
+npm run build                         # TypeScript build and post-build packaging
+npm test                              # Full Vitest suite
+npm run lint                          # ESLint for src/
+npm run lint:assets                   # Validate packaged assets
+npm run verify:plugin-sync            # Check plugin synchronization
+npm run bench:memory-baseline         # Bounded-memory baseline harness
+npm run bench:observe-compare -- --observe FILE --baseline FILE --out FILE
+npm run guard:vmpi-smoke              # VMPI prerequisite and containment smoke check
+```
+
+The bounded runtime is controlled by `SVERKLO_RESOURCE_MODE=bounded|observe|legacy|unbounded`,
+`SVERKLO_RETRIEVAL_MODE=bounded|legacy`, `SVERKLO_MAX_RESIDENT_INDEXERS`,
+`SVERKLO_SQLITE_CACHE_MB`, `SVERKLO_EMBED_MAX_ITEMS`,
+`SVERKLO_EMBED_MAX_BYTES`, and `SVERKLO_RETRIEVAL_MAX_CANDIDATES`.
+`unbounded` requires `SVERKLO_ALLOW_UNBOUNDED=1` and is intended for
+development diagnostics. Byte limits use bare bytes or IEC units such as
+`8MiB`; ambiguous `MB`/`GB` forms are rejected. See
+[`docs/operations/memory-bounded-rollout.md`](./docs/operations/memory-bounded-rollout.md)
+and [`docs/operations/observe-mode.md`](./docs/operations/observe-mode.md).
+
+The model-guard/VMPI implementation is host-broker based, uses explicit model
+authorization and bounded run lifecycles, and treats Gondolin as the live
+programmatic backend seam. The live lane requires KVM, QEMU, pinned guest
+artifacts, and compatible checkpoint state; `guard:vmpi-smoke` exits 3 for an
+infrastructure-unavailable result and never silently falls back to TCG. See
+[`docs/operations/vmpi-model-guard.md`](./docs/operations/vmpi-model-guard.md)
+and [`docs/plans/vmpi-model-guard-tracer.md`](./docs/plans/vmpi-model-guard-tracer.md).
+
+The repository also contains the local-first marketing workflow. It consumes
+operator-provided snapshots and evidence, writes reports and decisions to a
+workspace, and never performs social-network actions. Its exact input schema
+and safety checks live under `src/marketing/` and are exercised by the CLI
+tests.
 
 ---
 

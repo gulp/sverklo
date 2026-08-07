@@ -106,9 +106,11 @@ describe("ProviderLeasePool (sverklo-1ht.3.3)", () => {
   it("returns POOL_CAPACITY when all resident providers are leased", async () => {
     const pool = new ProviderLeasePool({ maxResidentProviders: 1 });
     const held = await pool.acquire(async () => fakeProvider("a", 8));
+    const rejected = fakeProvider("b", 16) as ClosableEmbeddingProvider & { closeCount: number };
     await expect(
-      pool.acquire(async () => fakeProvider("b", 16))
+      pool.acquire(async () => rejected)
     ).rejects.toMatchObject({ code: "POOL_CAPACITY" });
+    expect(rejected.closeCount).toBe(1);
     held.release();
   });
 

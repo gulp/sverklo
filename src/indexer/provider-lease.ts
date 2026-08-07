@@ -153,7 +153,14 @@ export class ProviderLeasePool {
       return this.issueLease(existing);
     }
 
-    await this.ensureCapacity();
+    try {
+      await this.ensureCapacity();
+    } catch (error) {
+      // The factory runs before capacity admission so its fingerprint can be
+      // inspected. Never strand a native provider when the pool is full.
+      await this.safeClose(created).catch(() => {});
+      throw error;
+    }
 
     const entry: InternalEntry = {
       key,

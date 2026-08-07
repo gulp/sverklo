@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -33,6 +33,25 @@ describe('SessionStore', () => {
       await expect(store.commit('g2', [{ ...change, relativePath: '../escape' }])).rejects.toThrow('SESSION_INVALID')
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects symlinked parent directories before publishing a guest file', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sverklo-session-'))
+    const outside = mkdtempSync(join(tmpdir(), 'sverklo-session-outside-'))
+    try {
+      symlinkSync(outside, join(dir, 'linked'))
+      const store = new SessionStore(dir)
+      await expect(store.commit('g1', [{
+        relativePath: 'linked/session.jsonl',
+        originalSha256: null,
+        guestContent: Buffer.from('guest'),
+        operation: 'create',
+      }])).rejects.toThrow('symlink parent')
+      expect(existsSync(join(outside, 'session.jsonl'))).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
     }
   })
 })

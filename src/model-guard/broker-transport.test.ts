@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -95,6 +95,83 @@ describe('authenticated broker transport', () => {
       expect(responses).toHaveLength(2)
       expect(JSON.parse(responses[0])).toEqual(JSON.parse(responses[1]))
 
+    } finally {
+      await server?.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('bounds request rate and retained duplicate results', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sverklo-broker-'))
+    const workDir = join(dir, 'work')
+    mkdirSync(workDir)
+    let server: BrokerServer | undefined
+    try {
+      await execFileAsync('br', ['init', '--prefix', 'transport', '--json'], { cwd: workDir, timeout: 10_000 })
+      server = new BrokerServer({
+        model: () => 'glm-5.2',
+        dbPath: join(workDir, '.beads', 'beads.db'),
+        maxRequestsPerSecond: 1,
+        maxRetainedRequests: 1,
+      })
+      const endpoint = await server.listen()
+      await expect(new BrokerClient(endpoint).request('ready', 'glm-5.2')).resolves.toBeDefined()
+      await expect(new BrokerClient(endpoint).request('ready', 'glm-5.2')).rejects.toThrow('QUOTA_EXCEEDED')
+    } finally {
+      await server?.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects connections above the per-run connection limit', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sverklo-broker-'))
+    const workDir = join(dir, 'work')
+    mkdirSync(workDir)
+    let server: BrokerServer | undefined
+    let first: ReturnType<typeof connect> | undefined
+    try {
+      await execFileAsync('br', ['init', '--prefix', 'transport', '--json'], { cwd: workDir, timeout: 10_000 })
+      server = new BrokerServer({ model: () => 'glm-5.2', dbPath: join(workDir, '.beads', 'beads.db'), maxConnections: 1 })
+      const endpoint = await server.listen()
+      first = connect(endpoint.port, endpoint.host)
+      await new Promise<void>((resolve, reject) => {
+        first!.once('connect', () => resolve())
+        first!.once('error', reject)
+      })
+      const second = connect(endpoint.port, endpoint.host)
+      await new Promise<void>((resolve, reject) => {
+        second.once('close', () => resolve())
+        second.once('error', reject)
+      })
+    } finally {
+      first?.destroy()
+      await server?.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects requests above the in-flight limit', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sverklo-broker-'))
+    const workDir = join(dir, 'work')
+    mkdirSync(workDir)
+    const slowBr = join(dir, 'slow-br.mjs')
+    writeFileSync(slowBr, '#!/usr/bin/env node\nsetTimeout(() => process.stdout.write(\'[]\'), 250)\n')
+    chmodSync(slowBr, 0o755)
+    let server: BrokerServer | undefined
+    try {
+      await execFileAsync('br', ['init', '--prefix', 'transport', '--json'], { cwd: workDir, timeout: 10_000 })
+      server = new BrokerServer({
+        model: () => 'glm-5.2',
+        brCommand: slowBr,
+        dbPath: join(workDir, '.beads', 'beads.db'),
+        maxInFlight: 1,
+        maxRequestsPerSecond: 10,
+      })
+      const endpoint = await server.listen()
+      const first = new BrokerClient(endpoint).request('ready', 'glm-5.2')
+      await new Promise(resolve => setTimeout(resolve, 25))
+      await expect(new BrokerClient(endpoint).request('ready', 'glm-5.2')).rejects.toThrow('QUOTA_EXCEEDED')
+      await expect(first).resolves.toEqual({ eligible: [], otherModel: [] })
     } finally {
       await server?.close()
       rmSync(dir, { recursive: true, force: true })

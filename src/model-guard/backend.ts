@@ -1,4 +1,5 @@
 export interface Backend {
+  configure? (config: { guestMounts: Readonly<Record<string, string>>; tcpHosts: Readonly<Record<string, string>> }): void
   prepare (): Promise<void>
   start (): Promise<void>
   executeArgv (argv: readonly string[]): Promise<{ exitCode: number; stdout: string; stderr: string }>
@@ -14,6 +15,8 @@ export interface FakeBackendOptions {
 export class FakeBackend implements Backend {
   readonly commands: string[][] = []
   readonly stops: boolean[] = []
+  configured: { guestMounts: Readonly<Record<string, string>>; tcpHosts: Readonly<Record<string, string>> } | undefined
+  configure (config: { guestMounts: Readonly<Record<string, string>>; tcpHosts: Readonly<Record<string, string>> }): void { this.configured = config }
   constructor (private readonly options: FakeBackendOptions = {}) {}
 
   async prepare (): Promise<void> {

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { access, constants } from 'node:fs/promises'
+import { access, constants, mkdir } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
@@ -24,13 +24,13 @@ async function main () {
     failures.push('KVM_UNAVAILABLE')
   }
 
-  const command = process.env.VMPI_COMMAND ?? 'vmpi'
   try {
-    const qemu = await execFileAsync(process.env.QEMU_COMMAND ?? 'qemu-system-x86_64', ['--version'], {
+    const qemuCommand = process.env.QEMU_COMMAND ?? 'qemu-system-x86_64'
+    const qemu = await execFileAsync(qemuCommand, ['--version'], {
       timeout: Number(process.env.VMPI_STATUS_TIMEOUT_MS ?? 10_000),
       maxBuffer: 1024 * 1024,
     })
-    event('prerequisite.qemu', 'ok', { command: process.env.QEMU_COMMAND ?? 'qemu-system-x86_64', output: qemu.stdout.trim().split('\n')[0] })
+    event('prerequisite.qemu', 'ok', { command: qemuCommand, output: qemu.stdout.trim().split('\n')[0] })
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
     event('prerequisite.qemu', 'infrastructure_unavailable', { reason_code: 'QEMU_UNAVAILABLE', message: detail })
@@ -38,22 +38,55 @@ async function main () {
   }
 
   try {
-    const result = await execFileAsync(command, ['status'], {
-      timeout: Number(process.env.VMPI_STATUS_TIMEOUT_MS ?? 10_000),
-      maxBuffer: 1024 * 1024,
-    })
-    event('prerequisite.vmpi', 'ok', { command, output: result.stdout.trim() })
+    await import('@earendil-works/gondolin')
+    event('prerequisite.gondolin', 'ok', { package: '@earendil-works/gondolin' })
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
-    event('prerequisite.vmpi', 'infrastructure_unavailable', {
-      reason_code: 'VMPI_UNAVAILABLE',
-      command,
+    event('prerequisite.gondolin', 'infrastructure_unavailable', {
+      reason_code: 'GONDOLIN_UNAVAILABLE',
+      package: '@earendil-works/gondolin',
       message: detail,
     })
-    failures.push('VMPI_UNAVAILABLE')
+    failures.push('GONDOLIN_UNAVAILABLE')
   }
 
   event('prerequisite.node', 'ok', { version: process.version })
+  const stateDir = process.env.VMPI_STATE_DIR
+  if (stateDir == null || stateDir.length === 0) {
+    event('prerequisite.state', 'infrastructure_unavailable', {
+      reason_code: 'STATE_DIR_UNAVAILABLE',
+      message: 'Set VMPI_STATE_DIR to a writable run/checkpoint directory',
+    })
+    failures.push('STATE_DIR_UNAVAILABLE')
+  } else {
+    try {
+      await mkdir(stateDir, { recursive: true })
+      await access(stateDir, constants.R_OK | constants.W_OK)
+      event('prerequisite.state', 'ok', { path: stateDir })
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      event('prerequisite.state', 'infrastructure_unavailable', { reason_code: 'STATE_DIR_UNAVAILABLE', message: detail })
+      failures.push('STATE_DIR_UNAVAILABLE')
+    }
+  }
+
+  const checkpointPath = process.env.VMPI_CHECKPOINT_PATH
+  if (checkpointPath == null || checkpointPath.length === 0) {
+    event('prerequisite.checkpoint', 'infrastructure_unavailable', {
+      reason_code: 'CHECKPOINT_UNAVAILABLE',
+      message: 'Set VMPI_CHECKPOINT_PATH to a validated Gondolin checkpoint',
+    })
+    failures.push('CHECKPOINT_UNAVAILABLE')
+  } else {
+    try {
+      await access(checkpointPath, constants.R_OK)
+      event('prerequisite.checkpoint', 'ok', { path: checkpointPath })
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      event('prerequisite.checkpoint', 'infrastructure_unavailable', { reason_code: 'CHECKPOINT_UNAVAILABLE', message: detail })
+      failures.push('CHECKPOINT_UNAVAILABLE')
+    }
+  }
   if (failures.length > 0) {
     event('prerequisite.summary', 'infrastructure_unavailable', { reason_codes: failures })
     process.exitCode = 3
@@ -61,8 +94,8 @@ async function main () {
   }
 
   event('vmpi.tracer', 'not_run', {
-    reason_code: 'GUARD_EXTENSION_NOT_INSTALLED',
-    message: 'The full direct-vmpi parity path requires the model guard Pi extension and broker endpoint.',
+    reason_code: 'TRACER_NOT_CONFIGURED',
+    message: 'The live Gondolin tracer requires a validated checkpoint, generated guard extension, and broker endpoint.',
   })
   process.exitCode = 3
 }

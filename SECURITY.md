@@ -6,8 +6,8 @@ Sverklo is pre-1.0. Only the latest released version on npm receives security up
 
 | Version | Supported |
 |---------|-----------|
-| 0.2.x   | ✅        |
-| < 0.2   | ❌        |
+| 0.29.x  | ✅        |
+| < 0.29   | ❌        |
 
 ## Reporting a Vulnerability
 

@@ -9,6 +9,7 @@ export interface GuardCheckpointMetadata {
   piVersion: string
   extensionFingerprint: string
   guestPackageFingerprint: string
+  runtimeArtifactManifestHash: string
   guardVersion: string
   backendPolicy: string
   gondolinAssetId: string
@@ -131,7 +132,7 @@ function parseMetadata (value: string): GuardCheckpointMetadata {
 
 function validateMetadata (metadata: GuardCheckpointMetadata): void {
   const fields: Array<keyof GuardCheckpointMetadata> = [
-    'piVersion', 'extensionFingerprint', 'guestPackageFingerprint',
+    'piVersion', 'extensionFingerprint', 'guestPackageFingerprint', 'runtimeArtifactManifestHash',
     'guardVersion', 'backendPolicy', 'gondolinAssetId', 'createdAt',
   ]
   if (metadata.schemaVersion !== CHECKPOINT_SCHEMA_VERSION || fields.some(field => typeof metadata[field] !== 'string' || metadata[field].length === 0)) {

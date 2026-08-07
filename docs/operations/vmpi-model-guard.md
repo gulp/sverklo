@@ -2,18 +2,32 @@
 
 ## Prerequisites
 
-The live VMPI lane requires all of the following:
+The live VMPI lane uses the Gondolin programmatic backend and requires all of
+the following:
 
 - readable and writable `/dev/kvm`;
 - QEMU `qemu-system-x86_64` on `PATH`;
-- the pinned `vmpi` runtime and compatible Gondolin guest assets;
+- pinned Pi/extension runtime artifacts and compatible Gondolin guest assets;
 - a writable VMPI state directory with enough disk space for one checkpoint;
 - enough memory for the configured VM budget and one concurrent VM by default.
 
-Run `npm run guard:vmpi-smoke` before a live run. Exit code `3` means
-infrastructure unavailable, not a functional pass. The command emits one
-structured event for every prerequisite and a summary containing all missing
-reason codes. It refuses TCG fallback when KVM is unavailable.
+The `vmpi` CLI executable is not itself a runtime prerequisite. The vMPI
+package is reference material for guest orchestration; the supported embedding
+seam is Gondolin.
+
+Run the prerequisite check with explicit state and checkpoint paths:
+
+```bash
+VMPI_STATE_DIR=/var/lib/sverklo-vmpi \
+VMPI_CHECKPOINT_PATH=/var/lib/sverklo-vmpi/base.qcow2 \
+npm run guard:vmpi-smoke
+```
+
+Exit code `3` means infrastructure unavailable, not a functional pass. The
+command emits one structured event for every prerequisite and a summary
+containing all missing reason codes. It refuses TCG fallback when KVM is
+unavailable. The `vmpi` CLI is not invoked; Gondolin package availability is
+checked directly.
 
 ## Resource defaults
 
@@ -28,10 +42,12 @@ cannot extend it.
 
 ## Event and artifact policy
 
-Events use the versioned schema defined by the VMPI plan. Required fields are
-`event_name`, `event_version`, `sequence`, `timestamp`, `correlation_id`,
-`run_id`, `backend`, `model_id` when known, `phase`, `outcome`, `reason_code`
-when applicable, and `duration_ms` when complete.
+Events use the versioned schema defined by the VMPI plan. The lifecycle
+implementation records `event_name`, `event_version`, `sequence`, `timestamp`,
+`correlation_id`, `run_id`, `backend`, `phase`, `outcome`, and `duration_ms`,
+with `reason_code` on failures. Model identity remains in the broker request
+and generated guest configuration; it is not copied into every current
+lifecycle event.
 
 Retain only bounded, redacted failure artifacts:
 
@@ -43,6 +59,16 @@ Retain only bounded, redacted failure artifacts:
 
 Never retain prompts, capability tokens, secret values, raw guest filesystem
 contents, or unredacted guest output.
+
+## Current implementation boundary
+
+The host-side broker, authenticated transport, model identity checks, run
+controller, generated guest configuration, workspace staging, checkpoint
+generation store, resource admission, quotas, runtime-artifact validation,
+session merge store, and fake-backend tests are implemented. The live
+Gondolin factory and full Pi/checkpoint/session execution wiring remain an
+integration boundary. On hosts without KVM, the smoke result is an explicit
+infrastructure-unavailable result rather than evidence of a successful VM run.
 
 ## Alerts and recovery
 
