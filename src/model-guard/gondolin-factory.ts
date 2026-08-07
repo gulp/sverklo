@@ -41,6 +41,7 @@ export function createGondolinVmFactory (options: GondolinFactoryOptions = {}): 
     const { httpHooks } = createHttpHooks({ allowedHosts: [] })
     const mounts: Record<string, RealFSProvider> = {
       '/workspace': new RealFSProvider(runtime.workspacePath),
+      '/opt/sverklo/runtime-artifact': new RealFSProvider(runtime.artifact.root),
     }
     for (const [guestPath, hostPath] of Object.entries(runtime.guestMounts ?? {})) {
       mounts[guestPath] = new RealFSProvider(hostPath)

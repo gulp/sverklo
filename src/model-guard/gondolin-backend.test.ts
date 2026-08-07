@@ -14,6 +14,7 @@ const manifest: RuntimeArtifactManifest = {
   extensionVersion: 'ext-1',
   guardVersion: 'guard-1',
   gondolinGuestAssetBuildId: 'asset-1',
+  guestRuntime: { archivePath: 'bundle.tgz', piPath: '/usr/bin/pi' },
   target: { os: 'linux', libc: 'musl', arch: 'x64' },
   files: [{ path: 'bundle.tgz', bytes: payload.length, sha256: createHash('sha256').update(payload).digest('hex') }],
 }
@@ -43,6 +44,7 @@ describe('GondolinBackend', () => {
         memoryMiB: 512,
         cpuCount: 1,
         createVm: async () => vm,
+        installArtifact: false,
       })
       await backend.prepare()
       await backend.start()
@@ -67,8 +69,38 @@ describe('GondolinBackend', () => {
         memoryMiB: 512,
         cpuCount: 1,
         createVm: async () => ({ exec: () => ({ output: async function * () {}, then: () => Promise.resolve({ exitCode: 0, stdout: '', stderr: '' }) } as never), close: async () => {} }),
+        installArtifact: false,
       })
       await expect(backend.start()).rejects.toThrow('GONDOLIN_NOT_PREPARED')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('installs the declared runtime archive and verifies the persistent Pi path', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sverklo-gondolin-'))
+    const commands: string[][] = []
+    try {
+      const backend = new GondolinBackend({
+        artifactStore: new RuntimeArtifactStore(join(dir, 'artifacts')),
+        artifactManifest: manifest,
+        buildArtifact: async root => { await writeFile(join(root, 'bundle.tgz'), payload) },
+        checkpointPath: join(dir, 'checkpoint.qcow2'), workspacePath: join(dir, 'workspace'), memoryMiB: 512, cpuCount: 1,
+        createVm: async () => ({
+          exec: command => {
+            commands.push([...command])
+            return { then: (resolve: (value: { exitCode: number; stdout: string; stderr: string }) => unknown) => Promise.resolve(resolve({ exitCode: 0, stdout: '', stderr: '' })) } as never
+          },
+          close: async () => {},
+        }),
+      })
+      await backend.prepare()
+      await backend.start()
+      expect(commands).toEqual([
+        ['/bin/tar', '-xzf', '/opt/sverklo/runtime-artifact/bundle.tgz', '-C', '/'],
+        ['/usr/bin/test', '-x', '/usr/bin/pi'],
+      ])
+      await backend.stop(false)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -91,6 +123,7 @@ describe('GondolinBackend', () => {
           } as never),
           close: async () => { closed += 1 },
         }),
+        installArtifact: false,
       })
       await backend.prepare()
       await backend.start()
@@ -122,6 +155,7 @@ describe('GondolinBackend', () => {
           } as never),
           close: async () => { closed += 1 },
         }),
+        installArtifact: false,
       })
       await backend.prepare()
       await backend.start()

@@ -16,6 +16,7 @@ export interface RuntimeArtifactManifest {
   extensionVersion: string
   guardVersion: string
   gondolinGuestAssetBuildId: string
+  guestRuntime: { archivePath: string; piPath: string }
   target: { os: string; libc: string; arch: string }
   files: RuntimeArtifactFile[]
 }
@@ -118,6 +119,8 @@ export class RuntimeArtifactStore {
 function validateManifest (manifest: RuntimeArtifactManifest): void {
   if (manifest.schemaVersion !== RUNTIME_ARTIFACT_SCHEMA_VERSION ||
       [manifest.piVersion, manifest.extensionVersion, manifest.guardVersion, manifest.gondolinGuestAssetBuildId].some(value => typeof value !== 'string' || value.length === 0) ||
+      !isRecord(manifest.guestRuntime) || typeof manifest.guestRuntime.archivePath !== 'string' || typeof manifest.guestRuntime.piPath !== 'string' ||
+      !manifest.guestRuntime.piPath.startsWith('/usr/bin/') || manifest.guestRuntime.piPath.includes('..') || manifest.guestRuntime.archivePath.startsWith('/') || manifest.guestRuntime.archivePath.includes('..') ||
       !isRecord(manifest.target) ||
       [manifest.target.os, manifest.target.libc, manifest.target.arch].some(value => typeof value !== 'string' || value.length === 0) ||
       !Array.isArray(manifest.files)) throw new Error('ARTIFACT_INVALID: malformed manifest')
@@ -127,6 +130,7 @@ function validateManifest (manifest: RuntimeArtifactManifest): void {
       throw new Error('ARTIFACT_INVALID: malformed file entry')
     }
   }
+  if (!manifest.files.some(file => file.path === manifest.guestRuntime.archivePath)) throw new Error('ARTIFACT_INVALID: guest runtime archive is not declared')
 }
 
 function digest (value: Buffer): string {

@@ -40,6 +40,7 @@ export interface GondolinBackendOptions {
   tcpHosts?: Readonly<Record<string, string>>
   createVm: GondolinVmFactory
   quotas?: RunQuotas
+  installArtifact?: boolean
 }
 
 /** Gondolin adapter that keeps runtime preparation behind the Backend seam. */
@@ -74,6 +75,25 @@ export class GondolinBackend implements Backend {
       guestMounts: this.guestMounts ?? this.options.guestMounts,
       tcpHosts: this.tcpHosts ?? this.options.tcpHosts,
     })
+    if (this.options.installArtifact !== false) await this.installArtifact(this.vm)
+  }
+
+  private async installArtifact (vm: GondolinVm): Promise<void> {
+    if (this.artifact == null) throw new Error('GONDOLIN_NOT_PREPARED: runtime artifact is not validated')
+    const runtime = this.artifact.manifest.guestRuntime
+    const archive = `/opt/sverklo/runtime-artifact/${runtime.archivePath}`
+    const install = await vm.exec(['/bin/tar', '-xzf', archive, '-C', '/'], { cwd: '/', stdout: 'ignore', stderr: 'ignore' })
+    if (install.exitCode !== 0) {
+      await vm.close().catch(() => {})
+      this.vm = undefined
+      throw new Error(`GONDOLIN_RUNTIME_INSTALL_FAILED: tar exited ${install.exitCode}`)
+    }
+    const verify = await vm.exec(['/usr/bin/test', '-x', runtime.piPath], { cwd: '/', stdout: 'ignore', stderr: 'ignore' })
+    if (verify.exitCode !== 0) {
+      await vm.close().catch(() => {})
+      this.vm = undefined
+      throw new Error('GONDOLIN_RUNTIME_INVALID: persistent /usr/bin/pi is unavailable')
+    }
   }
 
   async executeArgv (argv: readonly string[], options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<GondolinCommandResult> {
