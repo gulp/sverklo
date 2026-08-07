@@ -6,13 +6,14 @@ The upstream repository has no `CONTRIBUTING.md`, `.github/CONTRIBUTING.md`, or
 AI-specific contribution policy. Its README directs proof receipts, corrections,
 and grep-better cases to [Discussion #79](https://github.com/sverklo/sverklo/discussions/79),
 which is categorized “Show and tell”. Recent merged engineering contributions
-use focused pull requests. Proposed sequence: post the reproduction and design
-question in the proof discussion or an issue, ask whether the maintainer wants
-issue-first discussion, then open a focused PR after alignment.
+use focused pull requests. Recommended route: post the reproduction and design
+question in the proof discussion or an issue, confirm whether the maintainer
+prefers an issue first, then open a focused PR once the direction is agreed.
 
-AI assistance should be disclosed in the PR. The contributor must claim human
-review only for behavior and evidence they actually reviewed. No upstream push
-or PR creation is authorized by this receipt.
+AI assistance should be disclosed in the PR. This work used the OpenAI Codex
+harness with the GPT-5 model. The contributor should claim human review only for
+behavior and evidence they actually reviewed. No upstream push or PR creation is
+authorized by this receipt.
 
 ## Proposed PR scope
 
@@ -32,16 +33,18 @@ The implementation is isolated on local branch
 5. `e7cc90e test(graph): cover resource and migration safety`
 
 The fork’s HTTP owner, systemd/runtime, MCP transport, model guard, and other
-fork-only changes are excluded.
+fork-only changes are outside this proposal.
 
 ## Compatibility and safety
 
 - `symbol_refs.source_file_id` is authoritative; `source_chunk_id` is nullable.
 - File-only rows use `file-range` provenance and never fabricate chunk identity.
-- Pre-v11 rows migrate transactionally through their existing chunks.
-- Ambiguous/orphan legacy rows fail loudly rather than silently assigning an owner.
-- Full indexing and `reindexFile()` commit file deletion, chunk/reference replacement,
-  embeddings, and provider fingerprint together; embedding failure rolls back.
+- Pre-v11 rows migrate automatically on database open through their existing chunks.
+- If a legacy row has no resolvable source chunk, database initialization fails
+  and the row is not assigned an owner without evidence.
+- Full indexing and `reindexFile()` replace a file's chunks and references in one
+  transaction with embeddings and the provider fingerprint; embedding failure
+  rolls back the whole replacement.
 - Exact and escaped substring lookup paths remain supported.
 - No graph-only path invokes the embedder; no source contents, symbols, or private
   paths are added to telemetry or failure summaries.
@@ -63,14 +66,15 @@ overlapping and malformed spans, large-source bounded extraction, public
 `refs`/impact provenance, wildcard escaping, legacy migration idempotency and
 orphan refusal, and rollback after forced embedding failure.
 
-One built-branch fixture measurement (240-line JavaScript file, deterministic
-four-dimensional test provider) recorded: full index `10.05 ms`, incremental
-reindex `1.28 ms`, `refs` `0.84 ms`, `impact` `0.34 ms`, two embedding-provider
-calls for the two indexing operations, and a 4 KiB SQLite main database. The
-20,000-line extraction regression stayed below its 2-second test budget. These
-are smoke measurements, not cross-machine performance claims; CI should retain
-the bounded-work assertion and maintainers should choose a representative
-large-repository baseline before setting a hard overhead budget.
+One built-branch fixture measurement used a 240-line JavaScript file and a
+deterministic four-dimensional test provider. It recorded a full index at
+`10.05 ms`, incremental reindex at `1.28 ms`, `refs` at `0.84 ms`, and `impact`
+at `0.34 ms`. The two indexing operations made two embedding-provider calls, and
+the SQLite main database was 4 KiB. The 20,000-line extraction regression stayed
+below its 2-second test budget. These numbers describe the fixture only. They do
+not establish cross-machine performance. CI should retain the bounded-work
+assertion, while maintainers should choose a representative large-repository
+baseline before setting a hard overhead budget.
 
 The parallel Vitest run was not used as the release gate: host contention caused
 intermittent 10–15 second setup timeouts. The same complete suite passed serially
