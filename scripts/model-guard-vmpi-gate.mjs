@@ -1,11 +1,21 @@
 #!/usr/bin/env node
 
 import { cp, readFile } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 
 const correlationId = `vmpi-gate-${randomUUID()}`
 const event = (step, result, details = {}) => console.log(JSON.stringify({ correlation_id: correlationId, step, result, ...details }))
+const memlock = (() => {
+  try {
+    const line = readFileSync('/proc/self/limits', 'utf8').split('\n').find(value => value.startsWith('Max locked memory'))
+    const match = line?.trim().match(/Max locked memory\s+(\d+)\s+(\d+)\s+(bytes|kbytes)$/)
+    if (match == null) return undefined
+    const multiplier = match[3] === 'kbytes' ? 1024 : 1
+    return { soft: Number(match[1]) * multiplier, hard: Number(match[2]) * multiplier }
+  } catch { return undefined }
+})()
 const required = ['VMPI_CHECKPOINT_PATH', 'VMPI_ARTIFACT_STORE', 'VMPI_ARTIFACT_MANIFEST', 'VMPI_DB_PATH', 'VMPI_WORKSPACE', 'VMPI_EXTENSION_DIR']
 const missing = required.filter(name => !process.env[name])
 
@@ -17,7 +27,7 @@ if (missing.length > 0) {
     execFileSync(process.env.QEMU_IMG_COMMAND ?? 'qemu-img', ['--version'], { stdio: 'ignore' })
   } catch (error) {
     const message = error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200)
-    event('gate.qemu-img', 'infrastructure_unavailable', { reason_code: 'QEMU_STORAGE_UNAVAILABLE', message })
+    event('gate.qemu-img', 'infrastructure_unavailable', { reason_code: 'QEMU_STORAGE_UNAVAILABLE', message, memlock_bytes: memlock })
     process.exitCode = 3
   }
 }

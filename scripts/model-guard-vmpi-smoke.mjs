@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { access, constants, mkdir, rm, writeFile } from 'node:fs/promises'
+import { access, constants, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { VmCheckpoint } from '@earendil-works/gondolin'
@@ -12,8 +12,20 @@ function event (step, result, details = {}) {
   console.log(JSON.stringify({ correlation_id: correlationId, step, result, ...details }))
 }
 
+async function memlockBytes () {
+  try {
+    const limits = await readFile('/proc/self/limits', 'utf8')
+    const line = limits.split('\n').find(value => value.startsWith('Max locked memory'))
+    const match = line?.trim().match(/Max locked memory\s+(\d+)\s+(\d+)\s+(bytes|kbytes)$/)
+    if (match == null) return undefined
+    const multiplier = match[3] === 'kbytes' ? 1024 : 1
+    return { soft: Number(match[1]) * multiplier, hard: Number(match[2]) * multiplier }
+  } catch { return undefined }
+}
+
 async function main () {
   const failures = []
+  event('prerequisite.memlock', 'observed', { limit_bytes: await memlockBytes() })
   try {
     await access('/dev/kvm', constants.R_OK | constants.W_OK)
     event('prerequisite.kvm', 'ok', { path: '/dev/kvm' })
