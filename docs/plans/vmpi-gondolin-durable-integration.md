@@ -368,12 +368,13 @@ of that seam instead of being hidden behind a misleading `Promise` shape.
 
 ## Current baseline and bet-invalidating condition
 
-The current implementation has the broker, lifecycle, fake adapter, artifact
-store, checkpoint generation store, workspace policy, quotas, per-run network
-configuration, and a pinned Gondolin factory seam. The factory still narrows
-Gondolin execution to a promise-shaped command result, does not consume the
-prepared artifact inside the guest, and does not enforce KVM. Those are the
-first implementation slices in Sections 2–4.
+The current implementation has the broker, lifecycle, caller-facing
+`GuestRun` contract, fake adapter, streamed Gondolin execution seam, artifact
+store, Gondolin-trailer checkpoint validation, workspace policy, quotas,
+per-run exact network configuration, mount allowlisting, and a pinned QEMU/KVM
+factory seam. The prepared artifact is identity-bound to the checkpoint and
+passed into the factory, while persistent guest installation and live
+checkpoint-backed execution still require Gate C evidence.
 
 The integration is durable only after Gate C proves a real checkpoint-backed
 `ready` run and Gate D proves parity, negative containment, bounded streaming
