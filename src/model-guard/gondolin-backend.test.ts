@@ -100,4 +100,38 @@ describe('GondolinBackend', () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('force-closes the VM when the caller cancels a streaming command', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sverklo-gondolin-'))
+    let closed = 0
+    try {
+      const backend = new GondolinBackend({
+        artifactStore: new RuntimeArtifactStore(join(dir, 'artifacts')),
+        artifactManifest: manifest,
+        buildArtifact: async root => { await writeFile(join(root, 'bundle.tgz'), payload) },
+        checkpointPath: join(dir, 'checkpoint.qcow2'), workspacePath: join(dir, 'workspace'), memoryMiB: 512, cpuCount: 1,
+        createVm: async () => ({
+          exec: (_command, options) => ({
+            output: async function * () {
+              await new Promise<void>((resolve, reject) => {
+                if (options.signal?.aborted) reject(new Error('GONDOLIN_CANCELLED'))
+                else options.signal?.addEventListener('abort', () => reject(new Error('GONDOLIN_CANCELLED')), { once: true })
+              })
+            },
+            then: () => Promise.resolve({ exitCode: 0, stdout: '', stderr: '' }),
+          } as never),
+          close: async () => { closed += 1 },
+        }),
+      })
+      await backend.prepare()
+      await backend.start()
+      const signal = new AbortController()
+      const execution = backend.executeArgv(['--interactive'], { signal: signal.signal })
+      signal.abort()
+      await expect(execution).rejects.toThrow('GONDOLIN_CANCELLED')
+      expect(closed).toBe(1)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })
