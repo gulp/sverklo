@@ -52,7 +52,7 @@ export function createGondolinVmFactory (options: GondolinFactoryOptions = {}): 
       startTimeoutMs: options.startTimeoutMs ?? 30_000,
       httpHooks,
       debugLog: options.debugLog,
-      sandbox: { vmm: 'qemu', accel: 'kvm', ...(options.machineType == null ? {} : { machineType: options.machineType }) },
+      sandbox: { vmm: 'qemu', accel: 'kvm', console: 'none', ...(options.machineType == null ? {} : { machineType: options.machineType }) },
       ...(runtime.tcpHosts == null ? {} : { tcp: { hosts: { ...runtime.tcpHosts } } }),
       vfs: { mounts },
     })
