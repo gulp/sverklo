@@ -9,6 +9,16 @@ export interface GondolinFactoryOptions {
   machineType?: string
 }
 
+const ALLOWED_GUEST_MOUNTS = new Set(['/workspace', '/root/.pi/agent/extensions'])
+
+/** Reject broad or privileged guest mounts before Gondolin receives them. */
+export function validateGondolinMounts (mounts: Readonly<Record<string, string>>): void {
+  for (const [guestPath, hostPath] of Object.entries(mounts)) {
+    if (!ALLOWED_GUEST_MOUNTS.has(guestPath)) throw new Error(`GONDOLIN_INVALID: guest mount is not allowlisted: ${guestPath}`)
+    if (!hostPath.startsWith('/') || hostPath.includes('\0')) throw new Error(`GONDOLIN_INVALID: host mount path is invalid: ${guestPath}`)
+  }
+}
+
 /**
  * Build the supported Gondolin VM seam used by the VMPI backend.
  *
@@ -18,6 +28,7 @@ export interface GondolinFactoryOptions {
  */
 export function createGondolinVmFactory (options: GondolinFactoryOptions = {}): GondolinVmFactory {
   return async (runtime: GondolinVmFactoryOptions): Promise<GondolinVm> => {
+    validateGondolinMounts(runtime.guestMounts ?? {})
     try {
       await access('/dev/kvm', constants.R_OK | constants.W_OK)
     } catch {
