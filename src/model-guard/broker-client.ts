@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { connect } from 'node:net'
 import { decodeResponse, encodeFrame, GUARD_PROTOCOL_VERSION, MAX_FRAME_BYTES, type GuardResponse } from './protocol.js'
+import { normalizeModelIdentity } from './model-identity.js'
 
 export interface BrokerClientOptions {
   host: string
@@ -11,6 +12,10 @@ export interface BrokerClientOptions {
   leaseExpiresAt: number
   timeoutMs?: number
 }
+
+export type ClaimReconciliation =
+  | { outcome: 'claimed'; record: unknown }
+  | { outcome: 'ambiguous'; record?: unknown }
 
 /** Transport-only client shared by direct and vmpi Pi adapters. */
 export class BrokerClient {
@@ -32,6 +37,21 @@ export class BrokerClient {
     const response = await this.exchange(frame, requestId)
     if (!response.ok) throw new Error(`${response.error?.code ?? 'BROKER_ERROR'}: ${response.error?.message ?? 'request denied'}`)
     return response.data
+  }
+
+  /**
+   * Reconciles a lost claim response without replaying the mutation. A claim
+   * timeout is deliberately not converted into a second claim request.
+   */
+  async claimWithReconciliation (model: unknown, beadId: string): Promise<ClaimReconciliation> {
+    try {
+      return { outcome: 'claimed', record: await this.request('claim', model, beadId) }
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.startsWith('BROKER_TIMEOUT:')) throw error
+      const record = await this.request('status', model, beadId).catch(() => undefined)
+      if (isClaimedBy(record, model)) return { outcome: 'claimed', record }
+      return record === undefined ? { outcome: 'ambiguous' } : { outcome: 'ambiguous', record }
+    }
   }
 
   private async exchange (frame: Buffer, requestId: string): Promise<GuardResponse> {
@@ -70,4 +90,10 @@ export class BrokerClient {
       socket.once('connect', () => socket.write(frame))
     })
   }
+}
+
+function isClaimedBy (value: unknown, model: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const record = value as { status?: unknown; assignee?: unknown }
+  try { return record.status === 'in_progress' && record.assignee === normalizeModelIdentity(model) } catch { return false }
 }

@@ -31,8 +31,8 @@ describe('authenticated broker transport', () => {
 
       const ready = await client.request('ready', { provider: 'zai', id: 'glm-5.2' }) as { eligible: Array<{ id: string }> }
       expect(ready.eligible.map(bead => bead.id)).toContain(created.id)
-      const claimed = await client.request('claim', 'glm-5.2', created.id) as { id: string; status: string; assignee: string }
-      expect(claimed).toMatchObject({ id: created.id, status: 'in_progress', assignee: 'glm-5.2' })
+    const claimed = await client.claimWithReconciliation('glm-5.2', created.id)
+    expect(claimed).toMatchObject({ outcome: 'claimed', record: { id: created.id, status: 'in_progress', assignee: 'glm-5.2' } })
 
       const wrongModel = new BrokerClient(endpoint)
       await expect(wrongModel.request('ready', 'deepseek-v4-flash')).rejects.toThrow('MODEL_NOT_SUPPORTED')
